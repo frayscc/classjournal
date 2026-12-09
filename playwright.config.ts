@@ -16,6 +16,7 @@ export default defineConfig({
     baseURL: "http://localhost:5181",
     actionTimeout: 8_000,
     browserName: "chromium",
+    channel: process.env.CLASSJOURNAL_TEST_BROWSER === "chrome" ? "chrome" : undefined,
     locale: "zh-CN",
     trace: "retain-on-failure",
     screenshot: "only-on-failure",

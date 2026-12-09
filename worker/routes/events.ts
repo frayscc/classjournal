@@ -393,9 +393,10 @@ events.patch("/:id/deadline", async (c) => {
   const eventId = param(c, "id");
   const { dueDate } = await body(c, z.object({ dueDate: date.nullable() }));
   const [result] = await batch(c.env.DB, [
-    [`UPDATE events AS e SET updatedAt=max(?,updatedAt+1),updatedBy=?
+    [`UPDATE events AS e SET updatedAt=max(?,updatedAt+1),updatedBy=?,
+      status=CASE WHEN ? IS NOT NULL AND status='none' THEN 'todo' ELSE status END
       WHERE workspaceId=? AND classId=? AND id=? AND ${active}`,
-      Date.now(), actor(c).id, scope(c).workspace, classroomScope(c).id, eventId],
+      Date.now(), actor(c).id, dueDate, scope(c).workspace, classroomScope(c).id, eventId],
     [`INSERT INTO event_workflow(eventId,dueDate) SELECT ?,? WHERE changes()>0
       ON CONFLICT(eventId) DO UPDATE SET dueDate=excluded.dueDate`, eventId, dueDate],
   ]);
