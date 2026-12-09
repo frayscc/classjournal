@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { readFileSync, readdirSync } from "node:fs";
 import { eventInput, eventTitle, localDate } from "../shared/model.ts";
-import { parseCsv } from "../src/features/sheets.ts";
+import { parseCsv, readSheet } from "../src/features/sheets.ts";
 
 test("按工作空间时区得到业务日期", () => {
   const instant = new Date("2026-12-08T17:15:00Z");
@@ -46,6 +46,26 @@ test("读取含 BOM、换行与转义引号的 CSV", () => {
     ],
   );
   assert.throws(() => parseCsv('姓名\n"小禾'));
+});
+test("读取旧编码 Excel CSV 并保留学号前导零", async () => {
+  const gbk = Buffer.from(
+    "d0d5c3fb2cd1a7bac50d0ab3c2d0a1bacc2c3030310d0a",
+    "hex",
+  );
+  const utf16 = Buffer.concat([
+    Buffer.from([0xff, 0xfe]),
+    Buffer.from("姓名\t学号\r\n陈小禾\t001\r\n", "utf16le"),
+  ]);
+  const expected = [
+    ["姓名", "学号"],
+    ["陈小禾", "001"],
+  ];
+  assert.deepEqual(await readSheet(new File([gbk], "旧名单.csv")), expected);
+  assert.deepEqual(
+    await readSheet(new File([utf16], "Unicode 名单.csv")),
+    expected,
+  );
+  await assert.rejects(readSheet(new File([""], "名单.xls")), /另存为/);
 });
 function database() {
   const db = new DatabaseSync(":memory:");

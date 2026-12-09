@@ -21,7 +21,7 @@ concurrency:
   group: classjournal-production
 jobs:
   production:
-    if: vars.CLOUDFLARE_D1_DATABASE_ID != ''
+    if: github.ref == 'refs/heads/main' && vars.CLASSJOURNAL_DEPLOY_PROVIDER == 'github' && vars.CLOUDFLARE_D1_DATABASE_ID != ''
     environment: production
     runs-on: ubuntu-latest
     env:

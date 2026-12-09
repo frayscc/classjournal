@@ -42,7 +42,7 @@ Playwright 使用独立本地 D1、虚拟 WebAuthn 设备和虚构数据，运�
 4. 初始化新环境时，运行 `pnpm invite:bootstrap --remote --env production --origin https://classjournal.smsteacher.cn`。命令通过 Wrangler 写入一次性邀请，终端输出的链接请按凭据处理。已开通管理员后，初始化命令停止签发首位管理员邀请。
 5. 用虚构班级在正式域名验证注册、通行密钥、新建事件与导出。用 Cloudflare 的运行指标确认生产 CPU、错误率与读写量。浏览器虚拟设备覆盖 WebAuthn 协议流程，实际设备和 Workers 免费计划的 CPU 表现须在部署后验收。
 
-GitHub Actions 在 PR 和主分支上执行构建与测试。自动部署使用生产环境的 `CLOUDFLARE_API_TOKEN` Secret，以及仓库变量 `CLOUDFLARE_ACCOUNT_ID`、`CLOUDFLARE_D1_DATABASE_ID`、`CLASSJOURNAL_ORIGIN` 和 `CLASSJOURNAL_RP_ID`。部署工作流先校验配置和迁移，再发布。生产 Worker 中的 `BETTER_AUTH_SECRET` 单独配置，GitHub 构建不读取此值。初次使用可先手动部署并绑定自定义域名。
+GitHub Actions 在 PR 和主分支上执行构建与测试。现有 Worker 可从 Cloudflare 控制台的 Workers Builds 连接 GitHub 的 `main`，部署命令填写 `pnpm deploy`。若改用 GitHub Actions 发布，请先停用 Workers Builds，并设置仓库变量 `CLASSJOURNAL_DEPLOY_PROVIDER=github`。GitHub Actions 自动部署使用生产环境的 `CLOUDFLARE_API_TOKEN` Secret，以及仓库变量 `CLOUDFLARE_ACCOUNT_ID`、`CLOUDFLARE_D1_DATABASE_ID`、`CLASSJOURNAL_ORIGIN` 和 `CLASSJOURNAL_RP_ID`。部署工作流先校验配置和迁移，再发布。生产 Worker 中的 `BETTER_AUTH_SECRET` 单独配置，GitHub 构建不读取此值。初次使用可先手动部署并绑定自定义域名。
 
 ## 账号恢复和运维
 
@@ -58,7 +58,7 @@ pnpm invite:bootstrap --remote --env production --origin https://classjournal.sm
 
 ## 名单、备份与隐私
 
-- 名单第一行为字段名，可用「姓名、学号、小组、备注、状态」。姓名和学号必填。支持 UTF-8 CSV 与 `.xlsx`，单次最多 500 名学生，文件上限 3 MB。将学号列设为文本以保留前导零。浏览器完成 Excel 处理。
+- 名单第一行为字段名，可用「姓名、学号、小组、备注、状态」。姓名和学号必填。支持 UTF-8、GB18030 和带 BOM 的 UTF-16 CSV 以及 `.xlsx`。导入窗口提供 CSV 模板。单次最多 500 名学生，文件上限 3 MB。将学号列设为文本以保留前导零。浏览器完成 Excel 处理。
 - 工作空间备份包含班级、名单和历史关系、标签、事件及跟进。恢复前检查结构、冲突和关联，并创建新工作空间。成员授权须在恢复后重新授予，恢复记录的系统作者归到操作者。认证资料、会话、Secret 和平台审计不进入业务备份。浏览器预览支持约 3.8 MB 的文件，单批量超过 D1 请求容量的备份会提示失败。
 - 归档班级保留历史并对班级记录实行只读。可以在工作空间设置配置自动清理事件的保留天数，定时任务按工作空间时区执行。永久删除会级联删除关联与跟进。已删除学生的资料和关联会移除，原有自由文本可能仍包含其信息，需按实际情况处理。
 - 敏感响应禁止缓存，应用不将日志持久化到浏览器。应用不接入行为追踪或外部 AI。审计记录采用操作元数据，保留 90 天。对下载的 Excel 和 JSON 应采用学校认可的保存与传输方式。

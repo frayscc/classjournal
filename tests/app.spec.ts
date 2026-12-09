@@ -262,7 +262,8 @@ test("虚拟通行密钥、邀请、租户隔离和班级日志闭环", async ({
   const workbook = new ExcelJS.Workbook();
   const sheet = workbook.addWorksheet("名单");
   sheet.addRows([
-    ["姓名", "学号", "小组"],
+    ["七年级 2 班学生名单"],
+    ["学生姓名", "学生编号", "小组"],
     ["陈小禾", "01", "第一组"],
     ["苏小舟", "02", "第一组"],
   ]);
@@ -274,6 +275,19 @@ test("虚拟通行密钥、邀请、租户隔离和班级日志闭环", async ({
     .getByRole("button", { name: "导入名单", exact: true })
     .first()
     .click();
+  const templateDownload = page.waitForEvent("download");
+  await page.getByRole("button", { name: "下载 CSV 模板" }).click();
+  expect((await templateDownload).suggestedFilename()).toBe("学生名单模板.csv");
+  await page.getByLabel("选择 Excel 或 CSV 文件").setInputFiles({
+    name: "重复名单.csv",
+    mimeType: "text/csv",
+    buffer: Buffer.from("姓名,学号\r\n小甲,01\r\n小乙,01\r\n"),
+  });
+  await expect(page.getByText("第 2 条记录：学号重复")).toBeVisible();
+  await page.getByRole("button", { name: "预览名单" }).click();
+  await expect(
+    page.getByRole("button", { name: "确认导入 2 人" }),
+  ).toBeDisabled();
   await page.getByLabel("选择 Excel 或 CSV 文件").setInputFiles({
     name: "虚构名单.xlsx",
     mimeType:

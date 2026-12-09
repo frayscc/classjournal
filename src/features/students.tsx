@@ -50,6 +50,26 @@ const fields = [
   ["notes", "备注"],
   ["state", "状态"],
 ] as const;
+const rosterAliases = {
+  name: ["学生姓名", "学生名字", "名字"],
+  number: ["学生学号", "学生编号", "学籍号", "校内学号"],
+  groupName: ["分组", "学习小组", "组别"],
+  notes: ["学生备注", "说明"],
+  state: ["学生状态", "在校状态", "学籍状态"],
+};
+const normalizeHeader = (value: string) =>
+  value.normalize("NFKC").trim().replace(/[\s*]/g, "").toLowerCase();
+function matchRosterColumns(headers: string[]) {
+  return Object.fromEntries(
+    fields.map(([key, label]) => {
+      const names = [key, label, ...rosterAliases[key]].map(normalizeHeader);
+      const index = headers.findIndex((header) =>
+        names.includes(normalizeHeader(header)),
+      );
+      return [key, index < 0 ? "" : String(index)];
+    }),
+  );
+}
 const visible = (row: Student, q: string) =>
   [row.name, row.number, row.pinyin, row.initials].some((value) =>
     value.toLowerCase().includes(q.toLowerCase()),
@@ -262,7 +282,8 @@ function Import({
 }) {
   const [rows, setRows] = useState<string[][]>([]),
     [mapping, setMapping] = useState<Record<string, string>>({}),
-    [preview, setPreview] = useState(false);
+    [preview, setPreview] = useState(false),
+    [filename, setFilename] = useState("");
   const { error, busy, run, setError } = useFormAction();
   const headers = rows[0] ?? [];
   const imported = rows.slice(1).map((row) => {
@@ -275,56 +296,91 @@ function Import({
     const state = Object.entries(studentStates).find(
       ([key, label]) => obj.state === key || obj.state === label,
     )?.[0];
-    return { ...obj, state: state ?? (obj.state || "active") };
+    return {
+      ...obj,
+      state:
+        state ??
+        (["", "正常", "正常在读", "在校"].includes(obj.state)
+          ? "active"
+          : obj.state),
+    };
   });
+  const requiredMapped =
+    !!mapping.name && !!mapping.number && mapping.name !== mapping.number;
   const numbers = new Set(ctx.students.map((row) => row.number));
-  const issues = imported.flatMap((row, index) => {
-    const repeated = numbers.has(row.number);
-    numbers.add(row.number);
-    return repeated || !student.safeParse(row).success ? [index + 2] : [];
-  });
-  const valid =
-    !!imported.length &&
-    imported.length <= 500 &&
-    !issues.length &&
-    mapping.name !== "" &&
-    mapping.number !== "";
+  const issues = requiredMapped
+    ? imported.flatMap((row, index) => {
+        const reasons: string[] = [];
+        if (!row.name) reasons.push("缺少姓名");
+        if (!row.number) reasons.push("缺少学号");
+        if (row.number && numbers.has(row.number)) reasons.push("学号重复");
+        if (row.number) numbers.add(row.number);
+        if (!student.safeParse(row).success && !reasons.length)
+          reasons.push("状态不识别或字段过长");
+        return reasons.length
+          ? ["第 " + (index + 1) + " 条记录：" + reasons.join("、")]
+          : [];
+      })
+    : [];
+  const valid = imported.length > 0 && requiredMapped && !issues.length;
   return (
     <Modal title="导入学生名单" onClose={onClose} wide>
       <div className="form-stack">
+        <div className="section-head">
+          <p className="muted">支持 .xlsx 和 .csv，姓名和学号为必填列。</p>
+          <button
+            className="button"
+            type="button"
+            onClick={() =>
+              void run(async () => {
+                const { writeCsv } = await import("./sheets");
+                writeCsv(
+                  "学生名单模板",
+                  fields.map(([, label]) => label),
+                  [],
+                );
+              })
+            }
+          >
+            <Download size={16} />
+            下载 CSV 模板
+          </button>
+        </div>
         <label>
           选择 Excel 或 CSV 文件
           <input
             type="file"
             accept=".csv,.xlsx"
+            disabled={busy}
             onChange={(e) => {
-              const file = e.target.files?.[0];
+              const file = e.currentTarget.files?.[0];
               if (!file) return;
+              e.currentTarget.value = "";
+              setFilename(file.name);
               setRows([]);
               setPreview(false);
               void run(async () => {
                 try {
                   const { readSheet } = await import("./sheets");
                   const parsed = await readSheet(file);
-                  if (
-                    parsed.length < 2 ||
-                    parsed.length > 501 ||
-                    parsed[0].length > 100
-                  ) {
-                    setError("请检查表头，名单最多 500 名学生");
+                  const located = parsed.slice(0, 10).findIndex((line) => {
+                    const match = matchRosterColumns(line);
+                    return match.name !== "" && match.number !== "";
+                  });
+                  const roster = parsed.slice(Math.max(0, located));
+                  if (roster.length < 2) {
+                    setError("文件只有表头或没有有效记录，请至少填写一名学生");
                     return;
                   }
-                  setRows(parsed);
-                  setMapping(
-                    Object.fromEntries(
-                      fields.map(([key, label]) => {
-                        const i = parsed[0].findIndex(
-                          (v) => v.trim() === label || v.trim() === key,
-                        );
-                        return [key, i < 0 ? "" : String(i)];
-                      }),
-                    ),
-                  );
+                  if (
+                    roster.length > 501 ||
+                    roster.some((line) => line.length > 100)
+                  ) {
+                    setError("一次最多导入 500 名学生和 100 列");
+                    return;
+                  }
+                  setRows(roster);
+                  setMapping(matchRosterColumns(roster[0]));
                 } catch (issue) {
                   setError(
                     issue instanceof Error ? issue.message : "无法读取文件",
@@ -334,6 +390,7 @@ function Import({
             }}
           />
         </label>
+        {filename && <p className="muted">{busy ? "正在读取…" : filename}</p>}
         {!!rows.length && (
           <>
             <div className="form-grid">
@@ -357,13 +414,22 @@ function Import({
                 </label>
               ))}
             </div>
-            <p className="muted">
-              共 {imported.length} 行。
-              {issues.length > 0 &&
-                "请检查第 " +
-                  issues.slice(0, 10).join("、") +
-                  " 行的字段或重复学号。"}
-            </p>
+            <p className="muted">共 {imported.length} 条记录。</p>
+            {!requiredMapped && (
+              <p role="status" className="danger-text">
+                请分别匹配「姓名」和「学号」列。
+              </p>
+            )}
+            {issues.length > 0 && (
+              <ul className="danger-text" role="status">
+                {issues.slice(0, 8).map((issue) => (
+                  <li key={issue}>{issue}</li>
+                ))}
+                {issues.length > 8 && (
+                  <li>另有 {issues.length - 8} 条记录需要检查。</li>
+                )}
+              </ul>
+            )}
             {preview && (
               <div className="table-wrap">
                 <table>
@@ -398,7 +464,7 @@ function Import({
           {!preview ? (
             <button
               className="button"
-              disabled={!rows.length}
+              disabled={!rows.length || !requiredMapped || busy}
               onClick={() => setPreview(true)}
             >
               预览名单

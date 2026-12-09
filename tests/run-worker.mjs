@@ -38,11 +38,18 @@ config.d1_databases[0].migrations_dir = resolve(
   config.d1_databases[0].migrations_dir,
 );
 writeFileSync(join(path, "wrangler.json"), JSON.stringify(config));
+const buildDir = join(path, "dist");
+execFileSync("pnpm", ["exec", "vite", "build", "--outDir", buildDir], {
+  stdio: "inherit",
+});
 const server = spawn(
   "pnpm",
   [
     "exec",
     "vite",
+    "preview",
+    "--outDir",
+    buildDir,
     "--host",
     "localhost",
     "--port",
