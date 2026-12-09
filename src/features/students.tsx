@@ -306,6 +306,7 @@ function Import({
   const [rows, setRows] = useState<string[][]>([]),
     [mapping, setMapping] = useState<Record<string, string>>({}),
     [preview, setPreview] = useState(false),
+    [incremental, setIncremental] = useState(false),
     [filename, setFilename] = useState("");
   const { error, busy, run, setError } = useFormAction();
   const fileInput = useRef<HTMLInputElement>(null);
@@ -340,13 +341,16 @@ function Import({
   });
   const requiredMapped =
     !!mapping.name && !!mapping.number && mapping.name !== mapping.number;
-  const numbers = new Set(ctx.students.map((row) => row.number));
+  const currentRoster = new Map(ctx.students.map((row) => [row.number, row]));
+  const numbers = new Set<string>();
   const issues = requiredMapped
     ? imported.flatMap((row, index) => {
         const reasons: string[] = [];
         if (!row.name) reasons.push("缺少姓名");
         if (!row.number) reasons.push("缺少学号");
-        if (row.number && numbers.has(row.number)) reasons.push("学号重复");
+        if (row.number &&
+            (numbers.has(row.number) || (!incremental && currentRoster.has(row.number))))
+          reasons.push("学号重复");
         if (row.number) numbers.add(row.number);
         if (!studentGender.safeParse(row.gender).success)
           reasons.push("性别请填写男、女或留空");
@@ -357,7 +361,28 @@ function Import({
           : [];
       })
     : [];
-  const valid = imported.length > 0 && requiredMapped && !issues.length;
+  const plan = imported.map((row) => {
+    const current = currentRoster.get(row.number);
+    if (current && current.name !== row.name) return "学号对应姓名不同，跳过";
+    if (current && row.groupName && row.groupName !== current.groupName)
+      return "更新小组";
+    return current ? "跳过" : "新增";
+  });
+  const additions = incremental ? imported.filter((_, index) => plan[index] === "新增") : imported;
+  const groupUpdates = incremental ? imported.flatMap((row, index) => {
+    const current = currentRoster.get(row.number);
+    if (!current || plan[index] !== "更新小组") return [];
+    return [{
+      id: current.id,
+      name: row.name,
+      number: row.number,
+      previous: current.groupName,
+      groupName: row.groupName,
+    }];
+  }) : [];
+  const plannedCount = additions.length + groupUpdates.length;
+  const skipped = imported.length - plannedCount;
+  const valid = plannedCount > 0 && requiredMapped && !issues.length;
   return (
     <Modal title="导入学生名单" onClose={onClose} wide>
       <div className="form-stack">
@@ -462,6 +487,21 @@ function Import({
               ))}
             </div>
             <p className="muted">共 {imported.length} 条记录。</p>
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={incremental}
+                disabled={busy}
+                onChange={(e) => {
+                  setIncremental(e.target.checked);
+                  setPreview(false);
+                }}
+              />
+              增量导入
+            </label>
+            {incremental && (
+              <p className="muted">已有学生按学号和姓名匹配，只更新文件中填写的小组。姓名不匹配或小组没有变化的学生会跳过。</p>
+            )}
             {!requiredMapped && (
               <p role="status" className="danger-text">
                 请分别匹配「姓名」和「学号」列。
@@ -479,6 +519,9 @@ function Import({
             )}
             {preview && (
               <div className="table-wrap">
+                {incremental && (
+                  <p role="status">新增 {additions.length} 人 · 更新小组 {groupUpdates.length} 人 · 跳过 {skipped} 人</p>
+                )}
                 <table>
                   <thead>
                     <tr>
@@ -487,6 +530,7 @@ function Import({
                       <th>小组</th>
                       <th>状态</th>
                       <th>性别</th>
+                      {incremental && <th>导入操作</th>}
                     </tr>
                   </thead>
                   <tbody>
@@ -503,6 +547,7 @@ function Import({
                           {studentGenders[row.gender as StudentGender] ??
                             row.gender}
                         </td>
+                        {incremental && <td>{plan[i]}</td>}
                       </tr>
                     ))}
                   </tbody>
@@ -527,16 +572,20 @@ function Import({
               disabled={!valid || busy}
               onClick={() =>
                 void run(async () => {
-                  await api(ctx.classBase + "/students", "POST", {
-                    rows: imported,
-                  });
+                  const result = await api<{ count: number; updated: number; skipped: number }>(
+                    ctx.classBase + "/students",
+                    "POST",
+                    { rows: additions, groupUpdates },
+                  );
                   await refresh();
-                  ctx.notify("名单已导入");
+                  ctx.notify(incremental
+                    ? `新增 ${result.count} 人，更新小组 ${result.updated} 人，跳过 ${skipped + result.skipped} 人`
+                    : "名单已导入");
                   onClose();
                 })
               }
             >
-              确认导入 {imported.length} 人
+              确认导入 {plannedCount} 人
             </button>
           )}
         </div>

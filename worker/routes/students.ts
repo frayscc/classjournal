@@ -17,7 +17,7 @@ import {
   scope,
   type App,
 } from "../context";
-import { all, batch, fail, first, statement, uid } from "../db/access";
+import { all, batch, fail, first, statement, uid, type Statement } from "../db/access";
 
 const selection = `SELECT s.id,s.name,s.pinyin,s.initials,s.notes,s.gender,e.classId,e.number,e.groupName,e.state
   FROM class_enrollments e JOIN students s ON s.id=e.studentId AND s.workspaceId=e.workspaceId`;
@@ -47,7 +47,18 @@ students.post("/", async (c) => {
   editable(c);
   const source = await body(
     c,
-    z.object({ rows: z.array(student).min(1).max(500) }),
+    z.object({
+      rows: z.array(student).max(500),
+      groupUpdates: z.array(z.object({
+        id,
+        number: student.shape.number,
+        name: student.shape.name,
+        previous: z.string().max(40),
+        groupName: z.string().trim().min(1).max(40),
+      })).max(500).default([]),
+    }).refine(({ rows, groupUpdates }) =>
+      rows.length + groupUpdates.length > 0 && rows.length + groupUpdates.length <= 500,
+    ),
   );
   const workspace = scope(c).workspace;
   const classId = classroomScope(c).id;
@@ -62,9 +73,10 @@ students.post("/", async (c) => {
     }).toLowerCase(),
   }));
   const payload = JSON.stringify(rows);
-  if (new Set(rows.map((row) => row.number)).size !== rows.length)
+  const numbers = [...rows, ...source.groupUpdates].map((row) => row.number);
+  if (new Set(numbers).size !== numbers.length)
     fail(409, "名单包含重复学号");
-  await batch(c.env.DB, [
+  const writes: Statement[] = rows.length ? [
     [
       `INSERT INTO students (id,workspaceId,name,pinyin,initials,notes,gender) SELECT json_extract(value,'$.id'),?,json_extract(value,'$.name'),json_extract(value,'$.pinyin'),
       json_extract(value,'$.initials'),json_extract(value,'$.notes'),json_extract(value,'$.gender') FROM json_each(?)`,
@@ -78,8 +90,31 @@ students.post("/", async (c) => {
       classId,
       payload,
     ],
-  ]);
-  return c.json({ count: rows.length }, 201);
+  ] : [];
+  if (source.groupUpdates.length) {
+    writes.push([
+      `WITH imported AS (
+        SELECT json_extract(value,'$.id') AS studentId,
+          json_extract(value,'$.number') AS number,
+          json_extract(value,'$.name') AS name,
+          json_extract(value,'$.previous') AS previous,
+          json_extract(value,'$.groupName') AS groupName
+        FROM json_each(?)
+      )
+      UPDATE class_enrollments AS e SET groupName=imported.groupName
+      FROM imported JOIN students s ON s.id=imported.studentId AND s.name=imported.name
+      WHERE e.workspaceId=? AND e.classId=? AND e.studentId=imported.studentId
+        AND e.number=imported.number AND e.groupName=imported.previous
+        AND e.groupName<>imported.groupName
+        AND EXISTS (SELECT 1 FROM classes c WHERE c.id=e.classId AND c.archived=0)`,
+      JSON.stringify(source.groupUpdates),
+      workspace,
+      classId,
+    ]);
+  }
+  const writesResult = await batch(c.env.DB, writes);
+  const updated = source.groupUpdates.length ? (writesResult.at(-1)?.meta.changes ?? 0) : 0;
+  return c.json({ count: rows.length, updated, skipped: source.groupUpdates.length - updated }, 201);
 });
 students.patch("/gender", async (c) => {
   owner(c);

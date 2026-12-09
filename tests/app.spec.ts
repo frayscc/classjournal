@@ -697,6 +697,30 @@ test("虚拟通行密钥、邀请、租户隔离和班级日志闭环", async ({
   await expect(page.getByRole("button", { name: "删除", exact: true })).toBeDisabled();
   await page.getByRole("button", { name: "完成", exact: true }).click();
 
+  await page.getByRole("navigation", { name: "主导航" })
+    .getByRole("button", { name: "学生", exact: true }).click();
+  await page.getByRole("button", { name: "导入名单", exact: true }).first().click();
+  const rosterPicker = page.waitForEvent("filechooser");
+  await page.getByRole("button", { name: "选择名单文件" }).click();
+  await (await rosterPicker).setFiles({
+    name: "更新小组.csv", mimeType: "text/csv",
+    buffer: Buffer.from("姓名,学号,小组\r\n陈小禾,01,蓝组\r\n不同姓名,2,蓝组\r\n虚构新学生,100,绿组\r\n"),
+  });
+  await page.getByRole("checkbox", { name: "增量导入" }).check();
+  await page.getByRole("button", { name: "预览名单" }).click();
+  await expect(page.getByText("新增 1 人 · 更新小组 1 人 · 跳过 1 人")).toBeVisible();
+  await page.getByRole("button", { name: "确认导入 2 人" }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  const updatedRoster = await (await admin.get(classBase + "/students")).json();
+  expect(updatedRoster.find((row: { number: string }) => row.number === "01"))
+    .toMatchObject({ id: roster[0].id, name: "陈小禾", groupName: "蓝组", gender: "female" });
+  expect(updatedRoster.find((row: { number: string }) => row.number === "2"))
+    .toMatchObject({ id: roster[1].id, name: "苏小舟" });
+  expect(updatedRoster.find((row: { number: string }) => row.number === "100"))
+    .toMatchObject({ name: "虚构新学生", groupName: "绿组" });
+  await page.getByRole("navigation", { name: "主导航" })
+    .getByRole("button", { name: "时间轴", exact: true }).click();
+
   for (const [width, height, label] of [
     [1440, 900, "desktop"],
     [834, 1112, "tablet"],
