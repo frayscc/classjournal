@@ -510,12 +510,14 @@ function TagSettings({
   const [tag, setTag] = useState<Tag | true | null>(null),
     [group, setGroup] = useState<Group | true | null>(null),
     [merge, setMerge] = useState(false),
-    [confirm, setConfirm] = useState(false);
+    [confirm, setConfirm] = useState(false),
+    [deleting, setDeleting] = useState(false);
   const current = tag === true ? undefined : tag;
   const currentGroup = group === true ? undefined : group;
   async function done(text: string) {
     await refresh();
     setTag(null);
+    setDeleting(false);
     setGroup(null);
     setMerge(false);
     setConfirm(false);
@@ -542,6 +544,27 @@ function TagSettings({
           </button>
         </div>
       </div>
+      {tags.some((tag) => tag.pinned && !tag.disabled) && (
+        <section className="setting-section">
+          <div className="section-head">
+            <h3>常用标签</h3>
+          </div>
+          <div className="surface-chips">
+            {tags
+              .filter((tag) => tag.pinned && !tag.disabled)
+              .map((tag) => (
+                <button
+                  key={tag.id}
+                  className="surface-chip"
+                  aria-label={"编辑常用标签 " + tag.name}
+                  onClick={() => setTag(tag)}
+                >
+                  <Chip tag={tag} />
+                </button>
+              ))}
+          </div>
+        </section>
+      )}
       {[...groups, { id: null, name: "未分组", position: 0 }].map((g) => (
         <section className="setting-section" key={g.id ?? "none"}>
           <div className="section-head">
@@ -562,6 +585,7 @@ function TagSettings({
                 <button
                   className="surface-chip"
                   key={t.id}
+                  aria-label={"编辑标签 " + t.name}
                   onClick={() => setTag(t)}
                 >
                   <Chip tag={t} />
@@ -577,99 +601,146 @@ function TagSettings({
       ))}
       {tag && (
         <Modal
-          title={current ? "编辑标签" : "添加标签"}
-          onClose={() => setTag(null)}
+          title={deleting ? "删除标签" : current ? "编辑标签" : "添加标签"}
+          onClose={() => {
+            setDeleting(false);
+            setTag(null);
+          }}
         >
-          <form
-            className="form-stack"
-            onSubmit={(e) => {
-              const values = submitValues(e);
-              void run(async () => {
-                await api(base + "/tags/" + (current?.id ?? "new"), "PUT", {
-                  name: values.get("name"),
-                  color: values.get("color"),
-                  groupId: values.get("groupId") || null,
-                  position: Number(values.get("position")),
-                  pinned: !!values.get("pinned"),
-                  disabled: !!values.get("disabled"),
-                  praise: !!values.get("praise"),
+          {deleting && current ? (
+            <div className="form-stack">
+              <p>
+                删除「{current.name}」会移除它在此工作空间内的所有事件关联。
+              </p>
+              <ErrorLine error={error} />
+              <div className="modal-actions">
+                <button
+                  className="button"
+                  type="button"
+                  disabled={busy}
+                  onClick={() => setDeleting(false)}
+                >
+                  返回编辑
+                </button>
+                <button
+                  className="button danger"
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    void run(async () => {
+                      await api(base + "/tags/" + current.id, "DELETE");
+                      await done("标签已删除");
+                    })
+                  }
+                >
+                  确认删除标签
+                </button>
+              </div>
+            </div>
+          ) : (
+            <form
+              className="form-stack"
+              onSubmit={(e) => {
+                const values = submitValues(e);
+                void run(async () => {
+                  await api(base + "/tags/" + (current?.id ?? "new"), "PUT", {
+                    name: values.get("name"),
+                    color: values.get("color"),
+                    groupId: values.get("groupId") || null,
+                    position: Number(values.get("position")),
+                    pinned: !!values.get("pinned"),
+                    disabled: !!values.get("disabled"),
+                    praise: !!values.get("praise"),
+                  });
+                  await done("标签已保存");
                 });
-                await done("标签已保存");
-              });
-            }}
-          >
-            <label>
-              名称
-              <input
-                name="name"
-                required
-                maxLength={80}
-                defaultValue={current?.name}
-                autoFocus
-              />
-            </label>
-            <div className="form-grid">
+              }}
+            >
               <label>
-                标签组
-                <select name="groupId" defaultValue={current?.groupId ?? ""}>
-                  <option value="">未分组</option>
-                  {groups.map((g) => (
-                    <option key={g.id} value={g.id}>
-                      {g.name}
-                    </option>
-                  ))}
-                </select>
+                名称
+                <input
+                  name="name"
+                  required
+                  maxLength={80}
+                  defaultValue={current?.name}
+                  autoFocus
+                />
               </label>
+              <div className="form-grid">
+                <label>
+                  标签组
+                  <select name="groupId" defaultValue={current?.groupId ?? ""}>
+                    <option value="">未分组</option>
+                    {groups.map((g) => (
+                      <option key={g.id} value={g.id}>
+                        {g.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  排序
+                  <input
+                    name="position"
+                    type="number"
+                    min={0}
+                    max={9999}
+                    defaultValue={current?.position ?? 0}
+                  />
+                </label>
+              </div>
               <label>
-                排序
+                颜色
                 <input
-                  name="position"
-                  type="number"
-                  min={0}
-                  max={9999}
-                  defaultValue={current?.position ?? 0}
+                  name="color"
+                  type="color"
+                  defaultValue={current?.color ?? hues[0]}
                 />
               </label>
-            </div>
-            <label>
-              颜色
-              <input
-                name="color"
-                type="color"
-                defaultValue={current?.color ?? hues[0]}
-              />
-            </label>
-            <div className="toolbar-actions">
-              <label className="check">
-                <input
-                  type="checkbox"
-                  name="pinned"
-                  defaultChecked={!!current?.pinned}
-                />
-                常用
-              </label>
-              <label className="check">
-                <input
-                  type="checkbox"
-                  name="disabled"
-                  defaultChecked={!!current?.disabled}
-                />
-                停用
-              </label>
-              <label className="check">
-                <input
-                  type="checkbox"
-                  name="praise"
-                  defaultChecked={!!current?.praise}
-                />
-                计入表扬
-              </label>
-            </div>
-            <ErrorLine error={error} />
-            <button className="button primary" disabled={busy}>
-              保存标签
-            </button>
-          </form>
+              <div className="toolbar-actions">
+                <label className="check">
+                  <input
+                    type="checkbox"
+                    name="pinned"
+                    defaultChecked={!!current?.pinned}
+                  />
+                  设为常用标签
+                </label>
+                <label className="check">
+                  <input
+                    type="checkbox"
+                    name="disabled"
+                    defaultChecked={!!current?.disabled}
+                  />
+                  停用
+                </label>
+                <label className="check">
+                  <input
+                    type="checkbox"
+                    name="praise"
+                    defaultChecked={!!current?.praise}
+                  />
+                  计入表扬
+                </label>
+              </div>
+              <ErrorLine error={error} />
+              <div className="modal-actions">
+                {current && (
+                  <button
+                    type="button"
+                    className="button danger"
+                    disabled={busy}
+                    onClick={() => setDeleting(true)}
+                  >
+                    删除标签
+                  </button>
+                )}
+                <button className="button primary" disabled={busy}>
+                  保存标签
+                </button>
+              </div>
+            </form>
+          )}
         </Modal>
       )}
       {group && (
@@ -1089,6 +1160,7 @@ const auditLabels: Record<string, string> = {
   "event.bulk.delete": "批量删除事件",
   "event.bulk.tag": "批量添加标签",
   "tag.merge": "合并标签",
+  "tag.delete": "删除标签",
   "workspace.restore": "恢复工作空间",
 };
 export function Platform({

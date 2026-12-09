@@ -35,6 +35,7 @@ const schemas = {
     pinyin: z.string().max(400),
     initials: z.string().max(100),
     notes: student.shape.notes,
+    gender: student.shape.gender,
   }),
   class_enrollments: student
     .pick({ number: true, groupName: true, state: true })

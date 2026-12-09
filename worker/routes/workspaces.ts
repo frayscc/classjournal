@@ -159,6 +159,21 @@ workspaceRoutes.put("/tags/:id", async (c) => {
   if (!result.meta.changes) fail(404, "未找到标签");
   return c.json({ id: key });
 });
+workspaceRoutes.delete("/tags/:id", async (c) => {
+  owner(c);
+  const key = param(c, "id");
+  const workspace = scope(c).workspace;
+  const [, ...auditValues] = audit(actor(c).id, "tag.delete", key);
+  const [deleted] = await batch(c.env.DB, [
+    ["DELETE FROM tags WHERE workspaceId=? AND id=?", workspace, key],
+    [
+      "INSERT INTO audit_logs SELECT ?,?,?,?,? WHERE changes()>0",
+      ...auditValues,
+    ],
+  ]);
+  if (!deleted.meta.changes) fail(404, "未找到标签");
+  return c.json({ ok: true });
+});
 workspaceRoutes.put("/groups/:id", async (c) => {
   owner(c);
   const key = c.req.param("id") === "new" ? uid() : param(c, "id");

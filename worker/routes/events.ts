@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { z } from "zod";
 import {
+  compareStudentNumbers,
   date,
   eventInput,
   id,
@@ -48,12 +49,19 @@ type EventRow = Omit<Entry, "studentIds" | "tagIds" | "students" | "tags"> & {
   tags: string;
 };
 const entryFields = `e.id,e.classId,e.date,e.time,e.period,e.title,e.body,e.status,e.createdAt,e.updatedAt,
-  (SELECT json_group_array(json_object('id',s.id,'name',s.name)) FROM event_students es
-    JOIN students s ON es.studentId=s.id WHERE es.eventId=e.id) AS students,
+  (SELECT json_group_array(json_object('id',s.id,'name',s.name,'number',ce.number)) FROM event_students es
+    JOIN students s ON es.studentId=s.id
+    JOIN class_enrollments ce ON ce.studentId=es.studentId AND ce.classId=es.classId AND ce.workspaceId=es.workspaceId
+    WHERE es.eventId=e.id) AS students,
   (SELECT json_group_array(json_object('id',t.id,'name',t.name,'color',t.color,'groupId',t.groupId,'position',t.position,'pinned',t.pinned,'disabled',t.disabled,'praise',t.praise))
     FROM event_tags et JOIN tags t ON et.tagId=t.id WHERE et.eventId=e.id) AS tags`;
 function hydrate(row: EventRow): Entry {
-  const students: Entry["students"] = JSON.parse(row.students);
+  const found: { id: string; name: string; number: string }[] = JSON.parse(
+    row.students,
+  );
+  const students = found
+    .sort(compareStudentNumbers)
+    .map(({ id, name }) => ({ id, name }));
   const tags: Entry["tags"] = JSON.parse(row.tags);
   return {
     ...row,
@@ -209,17 +217,33 @@ workspaceEvents.get("/search-students", async (c) => {
   const { workspace, role } = scope(c);
   const { q } = parse(filters, c.req.query());
   if (!q) return c.json([]);
-  return c.json(
-    await all(
-      c.env.DB,
-      `SELECT s.id,s.name,ce.classId,ce.number,c.name AS className FROM students s
+  const rows = await all<{
+    id: string;
+    name: string;
+    classId: string;
+    number: string;
+    className: string;
+  }>(
+    c.env.DB,
+    `SELECT s.id,s.name,ce.classId,ce.number,c.name AS className FROM students s
     JOIN class_enrollments ce ON ce.studentId=s.id JOIN classes c ON c.id=ce.classId
     WHERE s.workspaceId=? AND (?='owner' OR EXISTS(SELECT 1 FROM class_members cm WHERE cm.classId=ce.classId AND cm.userId=?))
-    AND (instr(lower(s.name),?)>0 OR instr(s.pinyin,?)>0 OR instr(s.initials,?)>0 OR instr(lower(ce.number),?)>0) ORDER BY s.name LIMIT 30`,
-      workspace,
-      role,
-      actor(c).id,
-      ...Array<string>(4).fill(q.toLowerCase()),
+    AND (instr(lower(s.name),?)>0 OR instr(s.pinyin,?)>0 OR instr(s.initials,?)>0 OR instr(lower(ce.number),?)>0)
+    ORDER BY c.name,c.id,
+      CASE WHEN ce.number NOT GLOB '*[^0-9]*' THEN length(ltrim(ce.number,'0')) END,
+      CASE WHEN ce.number NOT GLOB '*[^0-9]*' THEN ltrim(ce.number,'0') END,
+      ce.number COLLATE NOCASE LIMIT 30`,
+    workspace,
+    role,
+    actor(c).id,
+    ...Array<string>(4).fill(q.toLowerCase()),
+  );
+  return c.json(
+    rows.sort(
+      (a, b) =>
+        a.className.localeCompare(b.className, "zh-CN") ||
+        a.classId.localeCompare(b.classId) ||
+        compareStudentNumbers(a, b),
     ),
   );
 });

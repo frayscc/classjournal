@@ -55,7 +55,27 @@ export const classroom = z.object({
   icon: z.enum(["book", "leaf", "star", "sun"]).default("book"),
   archived: z.boolean().default(false),
 });
+export const studentGender = z.enum(["unspecified", "male", "female"]);
+export type StudentGender = z.infer<typeof studentGender>;
+export const studentGenders: Record<StudentGender, string> = {
+  unspecified: "未设置",
+  male: "男",
+  female: "女",
+};
+
+const studentNumberOrder = new Intl.Collator("zh-CN", { numeric: true });
+export function compareStudentNumbers(
+  a: { number: string },
+  b: { number: string },
+) {
+  return (
+    studentNumberOrder.compare(a.number, b.number) ||
+    a.number.localeCompare(b.number, "en")
+  );
+}
+
 export const student = z.object({
+  gender: studentGender.default("unspecified"),
   name,
   number: z.string().trim().min(1).max(40),
   groupName: z.string().trim().max(40).default(""),

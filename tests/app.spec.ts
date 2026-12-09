@@ -263,9 +263,10 @@ test("虚拟通行密钥、邀请、租户隔离和班级日志闭环", async ({
   const sheet = workbook.addWorksheet("名单");
   sheet.addRows([
     ["七年级 2 班学生名单"],
-    ["学生姓名", "学生编号", "小组"],
-    ["陈小禾", "01", "第一组"],
-    ["苏小舟", "02", "第一组"],
+    ["学生姓名", "学生编号", "小组", "学生性别"],
+    ["唐小田", "10", "第一组", ""],
+    ["苏小舟", "2", "第一组", ""],
+    ["陈小禾", "01", "第一组", "女生"],
   ]);
   await page
     .getByRole("navigation", { name: "主导航" })
@@ -305,8 +306,28 @@ test("虚拟通行密钥、邀请、租户隔离和班级日志闭环", async ({
   });
   await page.getByRole("button", { name: "预览名单" }).click();
   await expect(page.getByRole("cell", { name: "陈小禾" })).toBeVisible();
-  await page.getByRole("button", { name: "确认导入 2 人" }).click();
+  await expect(
+    page.getByRole("cell", { name: "女", exact: true }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "确认导入 3 人" }).click();
   await expect(page.getByRole("button", { name: /陈小禾/ })).toBeVisible();
+  await expect(page.locator(".student-list .student-info strong")).toHaveText([
+    "陈小禾",
+    "苏小舟",
+    "唐小田",
+  ]);
+  await page.getByRole("button", { name: "批量设置性别" }).click();
+  const bulkGender = page.getByRole("dialog");
+  await expect(bulkGender.getByLabel("陈小禾（01）的性别")).toHaveValue(
+    "female",
+  );
+  await bulkGender.getByLabel("统一设置为").selectOption("male");
+  await bulkGender.getByRole("button", { name: "应用到当前 3 人" }).click();
+  await bulkGender.getByLabel("陈小禾（01）的性别").selectOption("female");
+  await bulkGender.getByRole("button", { name: "保存 2 项修改" }).click();
+  await expect(
+    page.getByRole("button", { name: /2 苏小舟|苏小舟 2.*男/ }),
+  ).toBeVisible();
   const csvDownload = page.waitForEvent("download");
   await page.getByRole("button", { name: "CSV", exact: true }).click();
   expect((await csvDownload).suggestedFilename()).toMatch(/学生名单\.csv$/);
@@ -325,7 +346,33 @@ test("虚拟通行密钥、邀请、租户隔离和班级日志闭环", async ({
   });
   expect(duplicate.status()).toBe(409);
   const roster = await (await admin.get(classBase + "/students")).json();
-  expect(roster).toHaveLength(2);
+  expect(
+    roster.map((row: { number: string; gender: string }) => [
+      row.number,
+      row.gender,
+    ]),
+  ).toEqual([
+    ["01", "female"],
+    ["2", "male"],
+    ["10", "male"],
+  ]);
+  const forbiddenGenderUpdate = await admin.patch(
+    classBase + "/students/gender",
+    {
+      headers,
+      data: {
+        changes: [
+          { id: roster[0].id, gender: "male" },
+          { id: foreign.id, gender: "female" },
+        ],
+      },
+    },
+  );
+  expect(forbiddenGenderUpdate.status()).toBe(409);
+  const unchanged = await (
+    await admin.get(classBase + "/students/" + roster[0].id)
+  ).json();
+  expect(unchanged.gender).toBe("female");
   expect(roster[0].pinyin).toBe("chenxiaohe");
   const tags = (await (await admin.get(base + "/tags")).json()).tags;
   const today = localDate(ws.timezone);
@@ -359,6 +406,11 @@ test("虚拟通行密钥、邀请、租户隔离和班级日志闭环", async ({
   ).toBe(404);
   await page.getByRole("button", { name: "新增事件" }).first().click();
   const editor = page.getByRole("dialog");
+  await expect(editor.locator(".student-picker button")).toHaveText([
+    "01 陈小禾",
+    "2 苏小舟",
+    "10 唐小田",
+  ]);
   await editor.getByRole("button", { name: "陈小禾" }).click();
   await editor.getByRole("button", { name: "苏小舟" }).click();
   await editor.getByRole("textbox", { name: "查找标签" }).fill(tags[0].name);
@@ -435,6 +487,18 @@ test("虚拟通行密钥、邀请、租户隔离和班级日志闭环", async ({
     await admin.get("/api/workspaces/" + restoredId + "/backup")
   ).json();
   expect(restoredBackup.event_students).toHaveLength(2);
+  expect(
+    restoredBackup.students.find(
+      (row: { name: string }) => row.name === "陈小禾",
+    ).gender,
+  ).toBe("female");
+  const legacy = structuredClone(backup);
+  for (const row of legacy.students) delete row.gender;
+  const legacyPreview = await admin.post("/api/restore", {
+    headers,
+    data: { mode: "preview", backup: legacy },
+  });
+  expect(legacyPreview.status()).toBe(200);
   expect(restoredBackup.event_followups[0].body).toContain("反馈");
   expect(restoredBackup.events[0].id).not.toBe(eventId);
 
@@ -459,6 +523,49 @@ test("虚拟通行密钥、邀请、租户隔离和班级日志闭环", async ({
       )
     ).status(),
   ).toBe(409);
+
+  const nav = page.getByRole("navigation", { name: "主导航" });
+  await nav.getByRole("button", { name: "设置" }).click();
+  await page.getByRole("button", { name: "标签", exact: true }).click();
+  await page.getByRole("button", { name: "添加标签" }).click();
+  await page.getByLabel("名称", { exact: true }).fill("作业复查");
+  await page.getByLabel("设为常用标签").check();
+  await page.getByRole("button", { name: "保存标签" }).click();
+  await expect(
+    page.getByRole("button", { name: "编辑常用标签 作业复查" }),
+  ).toBeVisible();
+  await page
+    .getByRole("button", { name: "编辑标签 作业复查", exact: true })
+    .click();
+  await page.getByLabel("名称", { exact: true }).fill("复查完成");
+  await page.getByRole("button", { name: "保存标签" }).click();
+  await expect(
+    page.getByRole("button", { name: "编辑常用标签 复查完成" }),
+  ).toBeVisible();
+  const newTag = (await (await admin.get(base + "/tags")).json()).tags.find(
+    (tag: { name: string }) => tag.name === "复查完成",
+  );
+  const attached = await admin.post(classBase + "/events/bulk", {
+    headers,
+    data: { ids: [eventId], action: "tag", tag: newTag.id },
+  });
+  expect(attached.ok(), await attached.text()).toBeTruthy();
+  const unauthTagDelete = await teacher.delete(base + "/tags/" + newTag.id, {
+    headers,
+  });
+  expect(unauthTagDelete.status()).toBe(403);
+  await page
+    .getByRole("button", { name: "编辑标签 复查完成", exact: true })
+    .click();
+  await page.getByRole("button", { name: "删除标签", exact: true }).click();
+  await page.getByRole("button", { name: "确认删除标签" }).click();
+  await expect(
+    page.getByRole("button", { name: "编辑标签 复查完成", exact: true }),
+  ).toHaveCount(0);
+  const retained = await admin.get(classBase + "/events/" + eventId);
+  expect(retained.status()).toBe(200);
+  expect((await retained.json()).entry.tagIds).not.toContain(newTag.id);
+  await nav.getByRole("button", { name: "时间轴" }).click();
 
   for (const [width, height, label] of [
     [1440, 900, "desktop"],

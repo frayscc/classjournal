@@ -14,10 +14,14 @@ import {
   Users,
 } from "lucide-react";
 import {
+  compareStudentNumbers,
   type Classroom,
   type Entry,
   student,
   studentStates,
+  studentGender,
+  studentGenders,
+  type StudentGender,
   type Student,
 } from "../../shared/model";
 import { api, refresh } from "../api";
@@ -49,6 +53,7 @@ const fields = [
   ["groupName", "小组"],
   ["notes", "备注"],
   ["state", "状态"],
+  ["gender", "性别"],
 ] as const;
 const rosterAliases = {
   name: ["学生姓名", "学生名字", "名字"],
@@ -56,6 +61,7 @@ const rosterAliases = {
   groupName: ["分组", "学习小组", "组别"],
   notes: ["学生备注", "说明"],
   state: ["学生状态", "在校状态", "学籍状态"],
+  gender: ["学生性别", "sex"],
 };
 const normalizeHeader = (value: string) =>
   value.normalize("NFKC").trim().replace(/[\s*]/g, "").toLowerCase();
@@ -74,6 +80,14 @@ const visible = (row: Student, q: string) =>
   [row.name, row.number, row.pinyin, row.initials].some((value) =>
     value.toLowerCase().includes(q.toLowerCase()),
   );
+function GenderOptions() {
+  return Object.entries(studentGenders).map(([value, label]) => (
+    <option key={value} value={value}>
+      {label}
+    </option>
+  ));
+}
+
 export function StudentForm({
   ctx,
   item,
@@ -151,6 +165,15 @@ export function StudentForm({
                     {text}
                   </option>
                 ))}
+              </select>
+            </label>
+            <label>
+              性别
+              <select
+                name="gender"
+                defaultValue={item?.gender ?? "unspecified"}
+              >
+                <GenderOptions />
               </select>
             </label>
           </div>
@@ -297,8 +320,17 @@ function Import({
     const state = Object.entries(studentStates).find(
       ([key, label]) => obj.state === key || obj.state === label,
     )?.[0];
+    const genderText = obj.gender.normalize("NFKC").toLowerCase();
+    const gender = ["男", "男生", "m", "male"].includes(genderText)
+      ? "male"
+      : ["女", "女生", "f", "female"].includes(genderText)
+        ? "female"
+        : ["", "未设置", "未填写", "未知"].includes(genderText)
+          ? "unspecified"
+          : genderText;
     return {
       ...obj,
+      gender,
       state:
         state ??
         (["", "正常", "正常在读", "在校"].includes(obj.state)
@@ -316,6 +348,8 @@ function Import({
         if (!row.number) reasons.push("缺少学号");
         if (row.number && numbers.has(row.number)) reasons.push("学号重复");
         if (row.number) numbers.add(row.number);
+        if (!studentGender.safeParse(row.gender).success)
+          reasons.push("性别请填写男、女或留空");
         if (!student.safeParse(row).success && !reasons.length)
           reasons.push("状态不识别或字段过长");
         return reasons.length
@@ -452,6 +486,7 @@ function Import({
                       <th>学号</th>
                       <th>小组</th>
                       <th>状态</th>
+                      <th>性别</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -463,6 +498,10 @@ function Import({
                         <td>
                           {studentStates[row.state as Student["state"]] ??
                             row.state}
+                        </td>
+                        <td>
+                          {studentGenders[row.gender as StudentGender] ??
+                            row.gender}
                         </td>
                       </tr>
                     ))}
@@ -505,6 +544,107 @@ function Import({
     </Modal>
   );
 }
+function BulkGender({
+  ctx,
+  rows,
+  onClose,
+}: {
+  ctx: JournalContext;
+  rows: Student[];
+  onClose: () => void;
+}) {
+  const [draft, setDraft] = useState<Record<string, StudentGender>>({});
+  const [fill, setFill] = useState<StudentGender | "">("");
+  const { error, busy, run } = useFormAction();
+  const changes = rows.flatMap((row) => {
+    const gender = draft[row.id];
+    return gender && gender !== row.gender ? [{ id: row.id, gender }] : [];
+  });
+  return (
+    <Modal title="批量设置性别" wide onClose={onClose}>
+      <div className="form-stack">
+        <div className="toolbar-actions flex-wrap">
+          <select
+            aria-label="统一设置为"
+            value={fill}
+            onChange={(e) => setFill(e.target.value as StudentGender | "")}
+          >
+            <option value="">选择性别</option>
+            <GenderOptions />
+          </select>
+          <button
+            className="button"
+            disabled={!fill || busy || rows.length > 500}
+            onClick={() => {
+              if (fill)
+                setDraft(Object.fromEntries(rows.map((row) => [row.id, fill])));
+            }}
+          >
+            应用到当前 {rows.length} 人
+          </button>
+        </div>
+        <div className="table-wrap student-gender-table">
+          <table>
+            <thead>
+              <tr>
+                <th>学号</th>
+                <th>姓名</th>
+                <th>性别</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row) => (
+                <tr key={row.id}>
+                  <td>{row.number}</td>
+                  <td>{row.name}</td>
+                  <td>
+                    <select
+                      aria-label={row.name + "（" + row.number + "）的性别"}
+                      value={draft[row.id] ?? row.gender}
+                      disabled={busy}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          [row.id]: e.target.value as StudentGender,
+                        })
+                      }
+                    >
+                      <GenderOptions />
+                    </select>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        {changes.length > 500 && (
+          <p className="danger-text">一次最多修改 500 人，请先缩小名单范围。</p>
+        )}
+        <ErrorLine error={error} />
+        <div className="modal-actions">
+          <button
+            className="button primary"
+            disabled={!changes.length || changes.length > 500 || busy}
+            onClick={() =>
+              void run(async () => {
+                const result = await api<{ count: number }>(
+                  ctx.classBase + "/students/gender",
+                  "PATCH",
+                  { changes },
+                );
+                await refresh();
+                ctx.notify("已更新 " + result.count + " 名学生");
+                onClose();
+              })
+            }
+          >
+            保存 {changes.length} 项修改
+          </button>
+        </div>
+      </div>
+    </Modal>
+  );
+}
 export function StudentPage({
   ctx,
   classes,
@@ -516,10 +656,10 @@ export function StudentPage({
 }) {
   const [search, setSearch] = useState(""),
     [group, setGroup] = useState(""),
-    [sort, setSort] = useState("number"),
     [grid, setGrid] = useState(false),
     [editing, setEditing] = useState(false),
     [importing, setImporting] = useState(false),
+    [settingGender, setSettingGender] = useState(false),
     [archived, setArchived] = useState(false);
   const { error, busy, run } = useFormAction();
   const groups = [
@@ -532,12 +672,7 @@ export function StudentPage({
         (!group || row.groupName === group) &&
         (archived || row.state !== "archived"),
     )
-    .sort((a, b) =>
-      sort === "group"
-        ? a.groupName.localeCompare(b.groupName, "zh-CN") ||
-          a.number.localeCompare(b.number, "zh-CN", { numeric: true })
-        : a.number.localeCompare(b.number, "zh-CN", { numeric: true }),
-    );
+    .sort(compareStudentNumbers);
   async function saveList(format: "csv" | "xlsx") {
     const { writeCsv, writeExcel } = await import("./sheets");
     const data = rows.map((row) => [
@@ -546,6 +681,7 @@ export function StudentPage({
       row.groupName,
       row.notes,
       studentStates[row.state],
+      row.gender === "unspecified" ? "" : studentGenders[row.gender],
     ]);
     const headers = fields.map((field) => field[1]);
     if (format === "csv")
@@ -564,6 +700,13 @@ export function StudentPage({
         </div>
         {writable && (
           <div className="toolbar-actions">
+            <button
+              className="button"
+              disabled={!rows.length}
+              onClick={() => setSettingGender(true)}
+            >
+              批量设置性别
+            </button>
             <button className="button" onClick={() => setImporting(true)}>
               <Upload size={16} />
               导入名单
@@ -594,14 +737,6 @@ export function StudentPage({
           {groups.map((g) => (
             <option key={g}>{g}</option>
           ))}
-        </select>
-        <select
-          aria-label="学生排序"
-          value={sort}
-          onChange={(e) => setSort(e.target.value)}
-        >
-          <option value="number">按学号排序</option>
-          <option value="group">按小组排序</option>
         </select>
         <label className="check">
           <input
@@ -652,7 +787,12 @@ export function StudentPage({
                   {row.groupName && " · " + row.groupName}
                 </small>
               </span>
-              <span className="muted">{studentStates[row.state]}</span>
+              <span className="muted">
+                {row.gender === "unspecified"
+                  ? ""
+                  : studentGenders[row.gender] + " · "}
+                {studentStates[row.state]}
+              </span>
               <ChevronRight size={17} />
             </button>
           ))}
@@ -683,6 +823,13 @@ export function StudentPage({
         />
       )}
       {importing && <Import ctx={ctx} onClose={() => setImporting(false)} />}
+      {settingGender && (
+        <BulkGender
+          ctx={ctx}
+          rows={rows}
+          onClose={() => setSettingGender(false)}
+        />
+      )}
     </main>
   );
 }
@@ -729,6 +876,8 @@ export function StudentProfile({
               {row.number} · {ctx.classroom.name}
               {row.groupName && " · " + row.groupName} ·{" "}
               {studentStates[row.state]}
+              {row.gender !== "unspecified" &&
+                " · " + studentGenders[row.gender]}
             </p>
           </div>
         </div>

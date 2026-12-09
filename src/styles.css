@@ -1678,6 +1678,9 @@ kbd {
   flex: 1;
   min-width: 0;
 }
+.table-wrap.student-gender-table {
+  max-height: 42dvh;
+}
 .table-wrap {
   max-height: 190px;
   overflow: auto;

@@ -27,6 +27,7 @@ import {
   type Followup,
   type Group,
   type Student,
+  compareStudentNumbers,
   type Tag,
   type Workspace,
 } from "../../shared/model";
@@ -315,12 +316,14 @@ export function EventEditor({
   const { error, busy, run, setError } = useFormAction();
   const field = <K extends keyof Draft>(key: K, value: Draft[K]) =>
     setDraft((current) => ({ ...current, [key]: value }));
-  const students = ctx.students.filter(
-    (row) =>
-      matches(row, studentQ) &&
-      (!["archived", "transferred", "graduated"].includes(row.state) ||
-        draft.studentIds.includes(row.id)),
-  );
+  const students = ctx.students
+    .filter(
+      (row) =>
+        matches(row, studentQ) &&
+        (!["archived", "transferred", "graduated"].includes(row.state) ||
+          draft.studentIds.includes(row.id)),
+    )
+    .sort(compareStudentNumbers);
   const tags = ctx.tags.filter(
     (row) =>
       (!row.disabled || draft.tagIds.includes(row.id)) &&
@@ -330,7 +333,7 @@ export function EventEditor({
     ...new Set(students.map((row) => row.groupName).filter(Boolean)),
   ];
   const pinned = tags.filter(
-    (tag) => tag.pinned || recent.tagIds.includes(tag.id),
+    (tag) => !tag.disabled && (tag.pinned || recent.tagIds.includes(tag.id)),
   );
   const frequent = students.filter((student) =>
     recent.studentIds.includes(student.id),
@@ -515,7 +518,7 @@ export function EventEditor({
                   field("studentIds", toggle(draft.studentIds, s.id))
                 }
               >
-                {s.name}
+                <span className="muted">{s.number}</span> {s.name}
               </button>
             ))}
             {!students.length && (

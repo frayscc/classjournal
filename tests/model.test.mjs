@@ -2,9 +2,21 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { readFileSync, readdirSync } from "node:fs";
-import { eventInput, eventTitle, localDate } from "../shared/model.ts";
+import {
+  compareStudentNumbers,
+  eventInput,
+  eventTitle,
+  localDate,
+} from "../shared/model.ts";
 import { parseCsv, readSheet } from "../src/features/sheets.ts";
 
+test("学号按数字顺序排序并保留原文字", () => {
+  const rows = ["A10", "10", "2", "001", "A2"].map((number) => ({ number }));
+  assert.deepEqual(
+    rows.sort(compareStudentNumbers).map((row) => row.number),
+    ["001", "2", "10", "A2", "A10"],
+  );
+});
 test("按工作空间时区得到业务日期", () => {
   const instant = new Date("2026-12-08T17:15:00Z");
   assert.equal(localDate("Asia/Shanghai", instant), "2026-12-09");
@@ -123,7 +135,7 @@ test("数据库约束拒绝跨租户标签以及其他班级的学生", () => {
   const db = database();
   db.exec(`INSERT INTO workspaces VALUES ('w1','一','Asia/Shanghai',0,0),('w2','二','Asia/Shanghai',0,0);
     INSERT INTO classes VALUES ('c1','w1','一班','','','#000000','book',0),('c2','w1','二班','','','#000000','book',0);
-    INSERT INTO students VALUES ('s1','w1','小禾','xiaohe','xh','');
+    INSERT INTO students (id,workspaceId,name,pinyin,initials,notes) VALUES ('s1','w1','小禾','xiaohe','xh','');
     INSERT INTO class_enrollments VALUES ('w1','c2','s1','01','','active');
     INSERT INTO tags VALUES ('t1','w2','学习','#000000',NULL,0,0,0,0);
     INSERT INTO events VALUES ('e1','w1','c1','2026-12-09',NULL,'','事件','','none',NULL,0,NULL,0);`);

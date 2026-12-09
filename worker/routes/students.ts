@@ -1,7 +1,13 @@
 import { Hono } from "hono";
 import { z } from "zod";
 import { pinyin } from "pinyin-pro";
-import { student, id, type Student } from "../../shared/model";
+import {
+  compareStudentNumbers,
+  student,
+  studentGender,
+  id,
+  type Student,
+} from "../../shared/model";
 import {
   body,
   classroomScope,
@@ -13,20 +19,18 @@ import {
 } from "../context";
 import { all, batch, fail, first, statement, uid } from "../db/access";
 
-const selection = `SELECT s.id,s.name,s.pinyin,s.initials,s.notes,e.classId,e.number,e.groupName,e.state
+const selection = `SELECT s.id,s.name,s.pinyin,s.initials,s.notes,s.gender,e.classId,e.number,e.groupName,e.state
   FROM class_enrollments e JOIN students s ON s.id=e.studentId AND s.workspaceId=e.workspaceId`;
 export const students = new Hono<App>();
-students.get("/", async (c) =>
-  c.json(
-    await all<Student>(
-      c.env.DB,
-      selection +
-        " WHERE e.workspaceId=? AND e.classId=? ORDER BY e.number COLLATE NOCASE",
-      scope(c).workspace,
-      classroomScope(c).id,
-    ),
-  ),
-);
+students.get("/", async (c) => {
+  const rows = await all<Student>(
+    c.env.DB,
+    selection + " WHERE e.workspaceId=? AND e.classId=?",
+    scope(c).workspace,
+    classroomScope(c).id,
+  );
+  return c.json(rows.sort(compareStudentNumbers));
+});
 students.get("/:id", async (c) => {
   const item = await first<Student>(
     c.env.DB,
@@ -62,8 +66,8 @@ students.post("/", async (c) => {
     fail(409, "名单包含重复学号");
   await batch(c.env.DB, [
     [
-      `INSERT INTO students (id,workspaceId,name,pinyin,initials,notes) SELECT json_extract(value,'$.id'),?,json_extract(value,'$.name'),json_extract(value,'$.pinyin'),
-      json_extract(value,'$.initials'),json_extract(value,'$.notes') FROM json_each(?)`,
+      `INSERT INTO students (id,workspaceId,name,pinyin,initials,notes,gender) SELECT json_extract(value,'$.id'),?,json_extract(value,'$.name'),json_extract(value,'$.pinyin'),
+      json_extract(value,'$.initials'),json_extract(value,'$.notes'),json_extract(value,'$.gender') FROM json_each(?)`,
       workspace,
       payload,
     ],
@@ -77,10 +81,49 @@ students.post("/", async (c) => {
   ]);
   return c.json({ count: rows.length }, 201);
 });
+students.patch("/gender", async (c) => {
+  owner(c);
+  editable(c);
+  const { changes } = await body(
+    c,
+    z.object({
+      changes: z
+        .array(z.object({ id, gender: studentGender }))
+        .min(1)
+        .max(500),
+    }),
+  );
+  if (new Set(changes.map((row) => row.id)).size !== changes.length)
+    fail(400, "名单中有重复学生");
+  const result = await statement(
+    c.env.DB,
+    `WITH selected AS (
+      SELECT json_extract(value,'$.id') id, json_extract(value,'$.gender') gender FROM json_each(?)
+    )
+    UPDATE students AS s SET gender=(SELECT selected.gender FROM selected WHERE selected.id=s.id)
+    WHERE s.workspaceId=? AND s.id IN (SELECT id FROM selected)
+      AND NOT EXISTS (
+        SELECT 1 FROM selected x WHERE NOT EXISTS (
+          SELECT 1 FROM class_enrollments ce
+          JOIN classes cl ON cl.id=ce.classId AND cl.workspaceId=ce.workspaceId AND cl.archived=0
+          WHERE ce.studentId=x.id AND ce.workspaceId=s.workspaceId AND ce.classId=?
+        )
+      )`,
+    JSON.stringify(changes),
+    scope(c).workspace,
+    classroomScope(c).id,
+  ).run();
+  if (result.meta.changes !== changes.length)
+    fail(409, "名单已变化，请刷新后重试");
+  return c.json({ count: result.meta.changes });
+});
 students.patch("/:id", async (c) => {
   owner(c);
   editable(c);
-  const input = await body(c, student);
+  const input = await body(
+    c,
+    student.extend({ gender: studentGender.optional() }),
+  );
   const studentId = param(c, "id");
   const workspace = scope(c).workspace;
   const classId = classroomScope(c).id;
@@ -96,7 +139,7 @@ students.patch("/:id", async (c) => {
     fail(404, "未找到学生");
   await batch(c.env.DB, [
     [
-      "UPDATE students SET name=?,pinyin=?,initials=?,notes=? WHERE workspaceId=? AND id=?",
+      "UPDATE students SET name=?,pinyin=?,initials=?,notes=?,gender=coalesce(?,gender) WHERE workspaceId=? AND id=?",
       input.name,
       pinyin(input.name, { toneType: "none", separator: "" }).toLowerCase(),
       pinyin(input.name, {
@@ -105,6 +148,7 @@ students.patch("/:id", async (c) => {
         separator: "",
       }).toLowerCase(),
       input.notes,
+      input.gender ?? null,
       workspace,
       studentId,
     ],
