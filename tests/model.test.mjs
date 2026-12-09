@@ -8,6 +8,11 @@ import {
   eventTitle,
   localDate,
 } from "../shared/model.ts";
+import {
+  parseQuickEntry,
+  quickCompletionAt,
+  quickEntryText,
+} from "../shared/quick-entry.ts";
 import { parseCsv, readSheet } from "../src/features/sheets.ts";
 
 test("学号按数字顺序排序并保留原文字", () => {
@@ -78,6 +83,100 @@ test("读取旧编码 Excel CSV 并保留学号前导零", async () => {
     expected,
   );
   await assert.rejects(readSheet(new File([""], "名单.xls")), /另存为/);
+});
+const quickDirectory = {
+  students: [
+    {
+      id: "s1",
+      name: "张三",
+      number: "01",
+      pinyin: "zhangsan",
+      initials: "zs",
+    },
+    { id: "s2", name: "李四", number: "02", pinyin: "lisi", initials: "ls" },
+    {
+      id: "s3",
+      name: "张三",
+      number: "03",
+      pinyin: "zhangsan",
+      initials: "zs",
+    },
+  ],
+  tags: [
+    { id: "t1", name: "体育课请假" },
+    { id: "t2", name: "课后 跟进" },
+  ],
+};
+const quickClock = {
+  today: "2026-12-10",
+  yesterday: "2026-12-09",
+  time: "08:30",
+};
+test("解析紧邻的学生标记、时间、标签和正文", () => {
+  const parsed = parseQuickEntry(
+    '@"张三 · 01"@李四 /now #体育课请假 已联系家长 @老师 #备注 /路径',
+    quickDirectory,
+    quickClock,
+  );
+  assert.deepEqual(parsed, {
+    studentIds: ["s1", "s2"],
+    tagIds: ["t1"],
+    date: "2026-12-10",
+    time: "08:30",
+    body: "已联系家长 @老师 #备注 /路径",
+    errors: [],
+  });
+  assert.deepEqual(
+    parseQuickEntry(
+      "@ls /yesterday /time 22:15 /todo 已通知",
+      quickDirectory,
+      quickClock,
+    ),
+    {
+      studentIds: ["s2"],
+      tagIds: [],
+      date: "2026-12-09",
+      time: "22:15",
+      status: "todo",
+      body: "已通知",
+      errors: [],
+    },
+  );
+});
+test("有歧义的人名和无效指令禁止静默写入", () => {
+  const invalid = parseQuickEntry(
+    "@zs /date 2026-02-30 /time 24:05 #不存在 备注",
+    quickDirectory,
+    quickClock,
+  );
+  assert.equal(invalid.errors.length, 4);
+  assert.match(invalid.errors[0], /匹配多名学生/);
+  assert.equal(invalid.body, "备注");
+  assert.equal(
+    parseQuickEntry("/now123 一段正文", quickDirectory, quickClock).errors
+      .length,
+    1,
+  );
+});
+test("结构化草稿往返文本时保留同名学生和带特殊字符的正文", () => {
+  const draft = {
+    studentIds: ["s3"],
+    tagIds: ["t2"],
+    body: "#中文正文\n/按原文保留",
+  };
+  const text = quickEntryText(draft, quickDirectory);
+  assert.match(text, /@"张三 · 03" #"课后 跟进"/);
+  assert.deepEqual(parseQuickEntry(text, quickDirectory, quickClock), {
+    ...draft,
+    errors: [],
+  });
+  assert.deepEqual(quickCompletionAt("@张三@ls #体育课请假", 6), {
+    marker: "@",
+    start: 3,
+    end: 6,
+    query: "ls",
+  });
+  assert.equal(quickCompletionAt("正文 @ls", 6), null);
 });
 function database() {
   const db = new DatabaseSync(":memory:");

@@ -91,6 +91,7 @@ function Shell({
   const [studentTarget, setStudentTarget] = useState<Target | null>(null),
     [entry, setEntry] = useState<Entry | null>(null),
     [draft, setDraft] = useState<Draft | null>(null),
+    [startInQuick, setStartInQuick] = useState(false),
     [editClass, setEditClass] = useState(""),
     [text, setText] = useState(""),
     [toast, setToast] = useState("");
@@ -190,9 +191,10 @@ function Shell({
     setDay("");
     changeView("timeline");
   }
-  function openDraft(date?: string, studentId?: string) {
+  function openDraft(date?: string, studentId?: string, quick = false) {
     if (!ctx?.editable) return;
     setEditClass(ctx.classroom.id);
+    setStartInQuick(quick);
     setDraft(
       blankDraft(
         date ?? (view === "calendar" ? currentDay : today),
@@ -203,6 +205,7 @@ function Shell({
   function related(entry: Entry, copy?: boolean) {
     setEntry(null);
     setEditClass(entry.classId);
+    setStartInQuick(false);
     setDraft(cloneDraft(entry, copy));
   }
   useEffect(() => {
@@ -219,7 +222,7 @@ function Shell({
       if (target?.matches("input,textarea,select,[contenteditable]")) return;
       if (event.key.toLowerCase() === "n" && ctx?.editable) {
         event.preventDefault();
-        openDraft();
+        openDraft(undefined, undefined, event.shiftKey);
       }
       if (event.key === "/") {
         event.preventDefault();
@@ -661,6 +664,7 @@ function Shell({
           key={draft.id ?? "new"}
           ctx={detail}
           initial={draft}
+          startInQuick={startInQuick}
           recent={recent}
           onClose={() => setDraft(null)}
           onRecent={(item) =>

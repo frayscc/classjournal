@@ -18,6 +18,12 @@ import {
 } from "lucide-react";
 import { api, refresh } from "../api";
 import {
+  parseQuickEntry,
+  quickEntryText,
+  studentMatches,
+} from "../../shared/quick-entry";
+import { QuickEntry } from "./quick-entry";
+import {
   eventInput,
   eventTitle,
   localDate,
@@ -130,10 +136,6 @@ export function cloneDraft(entry: Entry, copy = false): Draft {
 }
 const toggle = (items: string[], id: string) =>
   items.includes(id) ? items.filter((item) => item !== id) : [...items, id];
-const matches = (student: Student, q: string) =>
-  [student.name, student.number, student.pinyin, student.initials].some(
-    (value) => value.toLowerCase().includes(q.toLowerCase()),
-  );
 
 export function FilterBar({
   filters,
@@ -301,14 +303,23 @@ export function EventEditor({
   recent,
   onRecent,
   onClose,
+  startInQuick = false,
 }: {
   ctx: JournalContext;
   initial: Draft;
+  startInQuick?: boolean;
   recent: { studentIds: string[]; tagIds: string[] };
   onRecent: (value: Draft) => void;
   onClose: () => void;
 }) {
   const [draft, setDraft] = useState(initial),
+    [mode, setMode] = useState<"form" | "quick">(
+      startInQuick ? "quick" : "form",
+    ),
+    [showStudents, setShowStudents] = useState(false),
+    [quickText, setQuickText] = useState(() =>
+      startInQuick ? quickEntryText(initial, ctx) : "",
+    ),
     [studentQ, setStudentQ] = useState(""),
     [tagQ, setTagQ] = useState(""),
     [more, setMore] = useState(!!initial.id),
@@ -316,14 +327,52 @@ export function EventEditor({
   const { error, busy, run, setError } = useFormAction();
   const field = <K extends keyof Draft>(key: K, value: Draft[K]) =>
     setDraft((current) => ({ ...current, [key]: value }));
-  const students = ctx.students
+  const eligibleStudents = ctx.students
     .filter(
       (row) =>
-        matches(row, studentQ) &&
-        (!["archived", "transferred", "graduated"].includes(row.state) ||
-          draft.studentIds.includes(row.id)),
+        !["archived", "transferred", "graduated"].includes(row.state) ||
+        draft.studentIds.includes(row.id),
     )
     .sort(compareStudentNumbers);
+  const students = eligibleStudents.filter((row) =>
+    studentMatches(row, studentQ),
+  );
+  const directory = {
+    students: eligibleStudents,
+    tags: ctx.tags.filter(
+      (tag) => !tag.disabled || draft.tagIds.includes(tag.id),
+    ),
+  };
+  function resolveQuick() {
+    const now = new Date();
+    const today = localDate(ctx.workspace.timezone, now);
+    const time = new Intl.DateTimeFormat("en-GB", {
+      timeZone: ctx.workspace.timezone,
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    }).format(now);
+    const { errors, ...values } = parseQuickEntry(quickText, directory, {
+      today,
+      yesterday: shiftDay(today, -1),
+      time,
+    });
+    return { errors, values: { ...draft, ...values } };
+  }
+  function switchMode(next: "form" | "quick") {
+    if (next === mode || busy) return;
+    if (next === "form") {
+      const resolved = resolveQuick();
+      if (resolved.errors.length) {
+        setError(resolved.errors[0]);
+        return;
+      }
+      setDraft(resolved.values);
+    } else setQuickText(quickEntryText(draft, directory));
+    setError(null);
+    setMode(next);
+  }
+  const quickPreview = mode === "quick" ? resolveQuick().values : null;
   const tags = ctx.tags.filter(
     (row) =>
       (!row.disabled || draft.tagIds.includes(row.id)) &&
@@ -340,7 +389,16 @@ export function EventEditor({
   );
   async function save(next: boolean) {
     if (busy) return;
-    const parsed = eventInput.safeParse({ ...draft, time: draft.time || null });
+    const resolved =
+      mode === "quick" ? resolveQuick() : { errors: [], values: draft };
+    if (resolved.errors.length) {
+      setError(resolved.errors[0]);
+      return;
+    }
+    const parsed = eventInput.safeParse({
+      ...resolved.values,
+      time: resolved.values.time || null,
+    });
     if (!parsed.success) {
       setError("请检查日期，并填写标题、正文或选择学生与标签。");
       return;
@@ -351,11 +409,13 @@ export function EventEditor({
         draft.id ? "PUT" : "POST",
         parsed.data,
       );
-      onRecent(draft);
+      onRecent(resolved.values);
       void refresh();
       ctx.notify("事件已保存");
       if (next || continuous) {
-        setDraft(blankDraft(draft.date));
+        setDraft(blankDraft(resolved.values.date));
+        setQuickText("");
+        setShowStudents(false);
         setStudentQ("");
         setTagQ("");
         setMore(false);
@@ -371,232 +431,304 @@ export function EventEditor({
           void save(false);
         }}
         onKeyDown={(e) => {
-          if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+          if (
+            !e.nativeEvent.isComposing &&
+            e.key === "Enter" &&
+            (e.ctrlKey || e.metaKey)
+          ) {
             e.preventDefault();
             void save(false);
           }
         }}
       >
-        <div className="editor-fields">
-          <label>
-            发生日期
-            <input
-              type="date"
-              required
-              value={draft.date}
-              onChange={(e) => field("date", e.target.value)}
-            />
-          </label>
-          <label>
-            发生时间
-            <input
-              type="time"
-              value={draft.time}
-              onChange={(e) => field("time", e.target.value)}
-            />
-          </label>
+        <div className="quick-mode" role="group" aria-label="录入方式">
           <button
             type="button"
-            className="button subtle editor-more"
-            onClick={() => setMore(!more)}
-            aria-expanded={more}
+            aria-pressed={mode === "form"}
+            onClick={() => switchMode("form")}
           >
-            更多字段
-            <ChevronDown size={15} />
+            表单录入
+          </button>
+          <button
+            type="button"
+            aria-pressed={mode === "quick"}
+            onClick={() => switchMode("quick")}
+          >
+            文本快录 <kbd>⇧ N</kbd>
           </button>
         </div>
-        {more && (
-          <div className="editor-fields">
-            <label>
-              标题
-              <input
-                value={draft.title}
-                maxLength={120}
-                onChange={(e) => field("title", e.target.value)}
-              />
-            </label>
-            <label>
-              时段
-              <input
-                placeholder="如早读"
-                value={draft.period}
-                maxLength={30}
-                onChange={(e) => field("period", e.target.value)}
-              />
-            </label>
-            <label>
-              处理状态
-              <select
-                value={draft.status}
-                onChange={(e) =>
-                  field("status", e.target.value as Entry["status"])
-                }
+        {quickPreview ? (
+          <QuickEntry
+            value={quickText}
+            onChange={(value) => {
+              setQuickText(value);
+              setError(null);
+            }}
+            students={directory.students}
+            tags={directory.tags}
+            date={quickPreview.date}
+            time={quickPreview.time}
+            status={quickPreview.status}
+            studentIds={quickPreview.studentIds}
+            tagIds={quickPreview.tagIds}
+          />
+        ) : (
+          <>
+            <div className="editor-fields">
+              <label>
+                发生日期
+                <input
+                  type="date"
+                  required
+                  value={draft.date}
+                  onChange={(e) => field("date", e.target.value)}
+                />
+              </label>
+              <label>
+                发生时间
+                <input
+                  type="time"
+                  value={draft.time}
+                  onChange={(e) => field("time", e.target.value)}
+                />
+              </label>
+              <button
+                type="button"
+                className="button subtle editor-more"
+                onClick={() => setMore(!more)}
+                aria-expanded={more}
               >
-                {Object.entries(statuses).map(([key, value]) => (
-                  <option key={key} value={key}>
-                    {value}
-                  </option>
-                ))}
-              </select>
-            </label>
-          </div>
-        )}
-        <div className="picker">
-          <div className="picker-head">
-            <h3>
-              关联学生{" "}
-              {draft.studentIds.length > 0 && (
-                <small>{draft.studentIds.length}</small>
-              )}
-            </h3>
-            <label className="search-field">
-              <Search size={15} />
-              <input
-                aria-label="查找学生"
-                placeholder="姓名、拼音或学号"
-                value={studentQ}
-                onChange={(e) => setStudentQ(e.target.value)}
-              />
-            </label>
-          </div>
-          {groups.length > 0 && (
-            <div className="picker-groups">
-              {groups.map((group) => {
-                const ids = students
-                  .filter((s) => s.groupName === group)
-                  .map((s) => s.id);
-                const allSelected = ids.every((id) =>
-                  draft.studentIds.includes(id),
-                );
-                return (
-                  <button
-                    key={group}
-                    type="button"
-                    className="picker-chip"
-                    aria-pressed={allSelected}
-                    onClick={() =>
-                      field(
-                        "studentIds",
-                        allSelected
-                          ? draft.studentIds.filter((id) => !ids.includes(id))
-                          : [...new Set([...draft.studentIds, ...ids])],
-                      )
+                更多字段
+                <ChevronDown size={15} />
+              </button>
+            </div>
+            {more && (
+              <div className="editor-fields">
+                <label>
+                  标题
+                  <input
+                    value={draft.title}
+                    maxLength={120}
+                    onChange={(e) => field("title", e.target.value)}
+                  />
+                </label>
+                <label>
+                  时段
+                  <input
+                    placeholder="如早读"
+                    value={draft.period}
+                    maxLength={30}
+                    onChange={(e) => field("period", e.target.value)}
+                  />
+                </label>
+                <label>
+                  处理状态
+                  <select
+                    value={draft.status}
+                    onChange={(e) =>
+                      field("status", e.target.value as Entry["status"])
                     }
                   >
-                    {group}
-                  </button>
-                );
-              })}
-            </div>
-          )}
-          {!studentQ && frequent.length > 0 && (
-            <div className="picker-groups">
-              <span>最近</span>
-              {frequent.map((s) => (
-                <button
-                  key={s.id}
-                  type="button"
-                  className="picker-chip"
-                  aria-pressed={draft.studentIds.includes(s.id)}
-                  onClick={() =>
-                    field("studentIds", toggle(draft.studentIds, s.id))
-                  }
-                >
-                  {s.name}
-                </button>
-              ))}
-            </div>
-          )}
-          <div className="student-picker">
-            {students.map((s) => (
-              <button
-                key={s.id}
-                type="button"
-                className="picker-chip"
-                aria-pressed={draft.studentIds.includes(s.id)}
-                onClick={() =>
-                  field("studentIds", toggle(draft.studentIds, s.id))
-                }
-              >
-                <span className="muted">{s.number}</span> {s.name}
-              </button>
-            ))}
-            {!students.length && (
-              <span className="muted">
-                {studentQ ? "没有匹配的学生" : "暂无学生，可直接记录班级事件"}
-              </span>
+                    {Object.entries(statuses).map(([key, value]) => (
+                      <option key={key} value={key}>
+                        {value}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
             )}
-          </div>
-        </div>
-        <div className="picker">
-          <div className="picker-head">
-            <h3>
-              事件标签{" "}
-              {draft.tagIds.length > 0 && <small>{draft.tagIds.length}</small>}
-            </h3>
-            <label className="search-field">
-              <Search size={15} />
-              <input
-                aria-label="查找标签"
-                placeholder="搜索标签"
-                value={tagQ}
-                onChange={(e) => setTagQ(e.target.value)}
-              />
-            </label>
-          </div>
-          {!tagQ && pinned.length > 0 && (
-            <div className="picker-groups">
-              <span>常用 / 最近</span>
-              {pinned.map((tag) => (
+            <div className="picker">
+              <div className="picker-head">
+                <h3>
+                  关联学生{" "}
+                  {draft.studentIds.length > 0 && (
+                    <small>{draft.studentIds.length}</small>
+                  )}
+                </h3>
                 <button
                   type="button"
-                  className="picker-chip"
-                  key={tag.id}
-                  aria-pressed={draft.tagIds.includes(tag.id)}
-                  onClick={() => field("tagIds", toggle(draft.tagIds, tag.id))}
+                  className="button subtle"
+                  aria-expanded={showStudents}
+                  onClick={() => setShowStudents(!showStudents)}
                 >
-                  <Chip tag={tag} />
+                  {showStudents ? "收起名单" : "展开名单"}{" "}
+                  <ChevronDown size={15} />
                 </button>
-              ))}
-            </div>
-          )}
-          <div className="tag-picker">
-            {[...ctx.groups, { id: null, name: "其他" }].map((group) => {
-              const members = tags.filter((tag) => tag.groupId === group.id);
-              return (
-                members.length > 0 && (
-                  <div className="picker-groups" key={group.id ?? "other"}>
-                    <span>{group.name}</span>
-                    {members.map((tag) => (
+              </div>
+              {!showStudents && draft.studentIds.length > 0 && (
+                <p className="muted">
+                  {eligibleStudents
+                    .filter((student) => draft.studentIds.includes(student.id))
+                    .map((student) => student.name)
+                    .join("、")}
+                </p>
+              )}
+              {showStudents && (
+                <>
+                  <div className="picker-head">
+                    <label className="search-field">
+                      <Search size={15} />
+                      <input
+                        aria-label="查找学生"
+                        placeholder="姓名、拼音或学号"
+                        value={studentQ}
+                        onChange={(e) => setStudentQ(e.target.value)}
+                      />
+                    </label>
+                  </div>
+                  {groups.length > 0 && (
+                    <div className="picker-groups">
+                      {groups.map((group) => {
+                        const ids = students
+                          .filter((s) => s.groupName === group)
+                          .map((s) => s.id);
+                        const allSelected = ids.every((id) =>
+                          draft.studentIds.includes(id),
+                        );
+                        return (
+                          <button
+                            key={group}
+                            type="button"
+                            className="picker-chip"
+                            aria-pressed={allSelected}
+                            onClick={() =>
+                              field(
+                                "studentIds",
+                                allSelected
+                                  ? draft.studentIds.filter(
+                                      (id) => !ids.includes(id),
+                                    )
+                                  : [...new Set([...draft.studentIds, ...ids])],
+                              )
+                            }
+                          >
+                            {group}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                  {!studentQ && frequent.length > 0 && (
+                    <div className="picker-groups">
+                      <span>最近</span>
+                      {frequent.map((s) => (
+                        <button
+                          key={s.id}
+                          type="button"
+                          className="picker-chip"
+                          aria-pressed={draft.studentIds.includes(s.id)}
+                          onClick={() =>
+                            field("studentIds", toggle(draft.studentIds, s.id))
+                          }
+                        >
+                          {s.name}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  <div className="student-picker">
+                    {students.map((s) => (
                       <button
+                        key={s.id}
                         type="button"
                         className="picker-chip"
-                        key={tag.id}
-                        aria-pressed={draft.tagIds.includes(tag.id)}
+                        aria-pressed={draft.studentIds.includes(s.id)}
                         onClick={() =>
-                          field("tagIds", toggle(draft.tagIds, tag.id))
+                          field("studentIds", toggle(draft.studentIds, s.id))
                         }
                       >
-                        <Chip tag={tag} />
+                        <span className="muted">{s.number}</span> {s.name}
                       </button>
                     ))}
+                    {!students.length && (
+                      <span className="muted">
+                        {studentQ
+                          ? "没有匹配的学生"
+                          : "暂无学生，可直接记录班级事件"}
+                      </span>
+                    )}
                   </div>
-                )
-              );
-            })}
-            {!tags.length && <span className="muted">没有匹配的标签</span>}
-          </div>
-        </div>
-        <label>
-          补充描述
-          <textarea
-            rows={3}
-            value={draft.body}
-            maxLength={12000}
-            placeholder="写下需要记住的细节…"
-            onChange={(e) => field("body", e.target.value)}
-          />
-        </label>
+                </>
+              )}
+            </div>
+            <div className="picker">
+              <div className="picker-head">
+                <h3>
+                  事件标签{" "}
+                  {draft.tagIds.length > 0 && (
+                    <small>{draft.tagIds.length}</small>
+                  )}
+                </h3>
+                <label className="search-field">
+                  <Search size={15} />
+                  <input
+                    aria-label="查找标签"
+                    placeholder="搜索标签"
+                    value={tagQ}
+                    onChange={(e) => setTagQ(e.target.value)}
+                  />
+                </label>
+              </div>
+              {!tagQ && pinned.length > 0 && (
+                <div className="picker-groups">
+                  <span>常用 / 最近</span>
+                  {pinned.map((tag) => (
+                    <button
+                      type="button"
+                      className="picker-chip"
+                      key={tag.id}
+                      aria-pressed={draft.tagIds.includes(tag.id)}
+                      onClick={() =>
+                        field("tagIds", toggle(draft.tagIds, tag.id))
+                      }
+                    >
+                      <Chip tag={tag} />
+                    </button>
+                  ))}
+                </div>
+              )}
+              <div className="tag-picker">
+                {[...ctx.groups, { id: null, name: "其他" }].map((group) => {
+                  const members = tags.filter(
+                    (tag) => tag.groupId === group.id,
+                  );
+                  return (
+                    members.length > 0 && (
+                      <div className="picker-groups" key={group.id ?? "other"}>
+                        <span>{group.name}</span>
+                        {members.map((tag) => (
+                          <button
+                            type="button"
+                            className="picker-chip"
+                            key={tag.id}
+                            aria-pressed={draft.tagIds.includes(tag.id)}
+                            onClick={() =>
+                              field("tagIds", toggle(draft.tagIds, tag.id))
+                            }
+                          >
+                            <Chip tag={tag} />
+                          </button>
+                        ))}
+                      </div>
+                    )
+                  );
+                })}
+                {!tags.length && <span className="muted">没有匹配的标签</span>}
+              </div>
+            </div>
+            <label>
+              补充描述
+              <textarea
+                rows={3}
+                value={draft.body}
+                maxLength={12000}
+                placeholder="写下需要记住的细节…"
+                onChange={(e) => field("body", e.target.value)}
+              />
+            </label>
+          </>
+        )}
         <ErrorLine error={error} />
         <div className="modal-actions">
           {!draft.id && (

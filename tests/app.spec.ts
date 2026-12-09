@@ -406,6 +406,10 @@ test("虚拟通行密钥、邀请、租户隔离和班级日志闭环", async ({
   ).toBe(404);
   await page.getByRole("button", { name: "新增事件" }).first().click();
   const editor = page.getByRole("dialog");
+  const toggleRoster = editor.getByRole("button", { name: "展开名单" });
+  await expect(toggleRoster).toHaveAttribute("aria-expanded", "false");
+  await expect(editor.locator(".student-picker")).toHaveCount(0);
+  await toggleRoster.click();
   await expect(editor.locator(".student-picker button")).toHaveText([
     "01 陈小禾",
     "2 苏小舟",
@@ -566,6 +570,53 @@ test("虚拟通行密钥、邀请、租户隔离和班级日志闭环", async ({
   expect(retained.status()).toBe(200);
   expect((await retained.json()).entry.tagIds).not.toContain(newTag.id);
   await nav.getByRole("button", { name: "时间轴" }).click();
+
+  await page.keyboard.press("Shift+KeyN");
+  const quick = page.getByRole("dialog");
+  const textInput = quick.getByRole("textbox", { name: "文本内容" });
+  await expect(textInput).toBeFocused();
+  await textInput.pressSequentially("@cxh");
+  await expect(quick.getByRole("option", { name: /陈小禾/ })).toBeVisible();
+  await textInput.press("Tab");
+  await textInput.pressSequentially("@sxz");
+  await expect(quick.getByRole("option", { name: /苏小舟/ })).toBeVisible();
+  await textInput.press("Enter");
+  await textInput.pressSequentially("/now ");
+  await textInput.pressSequentially("/ti");
+  await expect(quick.getByRole("option", { name: /\/time/ })).toBeVisible();
+  await textInput.press("Enter");
+  await textInput.pressSequentially("08:35 /todo ");
+  await textInput.fill((await textInput.inputValue()) + "#体育课");
+  await quick.getByRole("option", { name: /体育课请假/ }).click();
+  await textInput.fill(
+    (await textInput.inputValue()) + "已联系家长，已约定复查时间。",
+  );
+  await quick.getByRole("button", { name: "表单录入" }).click();
+  await expect(quick.getByLabel("发生时间")).toHaveValue("08:35");
+  await expect(quick.getByLabel("补充描述")).toHaveValue(
+    "已联系家长，已约定复查时间。",
+  );
+  await quick.getByRole("button", { name: /文本快录/ }).click();
+  await expect(textInput).toBeFocused();
+  await textInput.press("Control+Enter");
+  await expect(quick).toHaveCount(0);
+  const quickSaved = (
+    await (
+      await admin.get(
+        classBase + "/events?q=" + encodeURIComponent("已联系家长"),
+      )
+    ).json()
+  ).entries[0];
+  expect(quickSaved).toMatchObject({
+    date: today,
+    time: "08:35",
+    status: "todo",
+    body: "已联系家长，已约定复查时间。",
+  });
+  expect(quickSaved.studentIds).toEqual([roster[0].id, roster[1].id]);
+  expect(quickSaved.tags.map((tag: { name: string }) => tag.name)).toEqual([
+    "体育课请假",
+  ]);
 
   for (const [width, height, label] of [
     [1440, 900, "desktop"],
