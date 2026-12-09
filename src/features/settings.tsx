@@ -45,11 +45,13 @@ const hues = ["#446b52", "#8f7047", "#547389", "#84617c", "#a36356"];
 export function ClassroomForm({
   base,
   item,
+  sources = [],
   onClose,
   onSave,
 }: {
   base: string;
   item?: Classroom;
+  sources?: Classroom[];
   onClose: () => void;
   onSave: (id: string) => void;
 }) {
@@ -63,6 +65,7 @@ export function ClassroomForm({
         item ? "PATCH" : "POST",
         {
           ...Object.fromEntries(values),
+          sourceClassId: values.get("sourceClassId") || undefined,
           color,
           archived: !!values.get("archived"),
         },
@@ -106,6 +109,16 @@ export function ClassroomForm({
             />
           </label>
         </div>
+        {!item && sources.length > 0 && (
+          <label>
+            沿用上一学期名单
+            <select name="sourceClassId">
+              <option value="">创建空班</option>
+              {sources.map((row) => <option key={row.id} value={row.id}>{[row.year, row.grade, row.name].filter(Boolean).join(" · ")}</option>)}
+            </select>
+            <small>复制在读学生的学号和小组，可在新班级中重新调整。以前的日志仍在原班级。</small>
+          </label>
+        )}
         <label>
           班级图标
           <select name="icon" defaultValue={item?.icon ?? "book"}>
@@ -398,7 +411,7 @@ function PreferenceSettings({
             </button>
             <IconButton
               label="删除通行密钥"
-              disabled={keys.data.length <= 1}
+              disabled={keys.data.length <= 1 && !profile.hasPassword}
               onClick={() => setRemove({ kind: "passkeys", id: key.id })}
             >
               <Trash2 size={16} />
@@ -1153,6 +1166,7 @@ function Backups({
   );
 }
 type AdminData = {
+  passwordEnabled: boolean;
   users: {
     id: string;
     name: string;
@@ -1179,6 +1193,7 @@ type AdminData = {
 };
 const auditLabels: Record<string, string> = {
   "account.create": "开通账号",
+  "account.password_reset_issued": "签发密码重置码",
   "account.email_verification": "签发邮箱核验码",
   "account.disabled": "停用账号",
   "account.active": "恢复账号",
@@ -1204,7 +1219,7 @@ export function Platform({
     queryFn: () => api<AdminData>("/platform"),
   });
   const [create, setCreate] = useState(false),
-    [emailProof, setEmailProof] = useState<{ code: string; email: string; expiresAt: number } | null>(null),
+    [emailProof, setEmailProof] = useState<{ code: string; email: string; expiresAt: number; reset?: boolean } | null>(null),
     [generated, setGenerated] = useState<{
       url: string;
       code: string | null;
@@ -1296,6 +1311,12 @@ export function Platform({
                     生成核验码
                   </button>
                 )}
+                {data.data?.passwordEnabled && user.role === "teacher" && user.status === "active" && !!user.emailVerified && (
+                  <button className="button" disabled={!profile.fresh || busy} onClick={() => void run(async () => {
+                    const grant = await api<{ code: string; email: string; expiresAt: number }>("/platform/users/" + user.id + "/password-reset", "POST");
+                    setEmailProof({ ...grant, reset: true });
+                  })}>生成重置码</button>
+                )}
                 {user.status !== "pending" && user.id !== profile.id && (
                   <button
                     className="button"
@@ -1371,14 +1392,14 @@ export function Platform({
         </>
       )}
       {emailProof && (
-        <Modal title="邮箱核验码" onClose={() => setEmailProof(null)}>
+        <Modal title={emailProof.reset ? "密码重置码" : "邮箱核验码"} onClose={() => setEmailProof(null)}>
           <div className="form-stack">
-            <p>请将核验码发到 {emailProof.email}。{when(emailProof.expiresAt)} 到期。</p>
-            <label>邮箱核验码<input readOnly value={emailProof.code} /></label>
+            <p>请将此码发到 {emailProof.email}。{when(emailProof.expiresAt)} 到期。</p>
+            <label>{emailProof.reset ? "密码重置码" : "邮箱核验码"}<input readOnly value={emailProof.code} /></label>
             <button className="button" onClick={() => void run(async () => {
               await navigator.clipboard.writeText(emailProof.code);
               notify("核验码已复制");
-            })}>复制核验码</button>
+            })}>复制</button>
             <ErrorLine error={error} />
           </div>
         </Modal>
@@ -1665,6 +1686,7 @@ export function SettingsPage({
         <ClassroomForm
           base={base}
           item={classEdit === true ? undefined : classEdit}
+          sources={classes}
           onClose={() => setClassEdit(null)}
           onSave={(id) => {
             if (classEdit === true) onClass(id);

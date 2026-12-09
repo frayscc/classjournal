@@ -13,7 +13,7 @@ import {
   tagInput,
   time,
 } from "../../shared/model";
-import { actor, body, owner, scope, type App } from "../context";
+import { actor, body, owner, scope, type App, type C } from "../context";
 import {
   audit,
   batch,
@@ -63,6 +63,7 @@ const schemas = {
     status,
     createdAt: millis,
     updatedAt: millis,
+    dueDate: date.nullable().default(null),
   }),
   event_students: z.object({ classId: id, eventId: id, studentId: id }),
   event_tags: z.object({ eventId: id, tagId: id }),
@@ -153,11 +154,19 @@ function inspect(payload: Backup) {
   unique(payload.event_tags, (row) => JSON.stringify([row.eventId, row.tagId]));
   return { counts };
 }
+function backupMetrics(c: C, results: D1Result[]) {
+  const sum = (metric: "duration" | "rows_read" | "rows_written") =>
+    results.reduce((total, result) => total + (result.meta[metric] ?? 0), 0);
+  c.header("Server-Timing", "d1;dur=" + sum("duration").toFixed(2));
+  c.header("X-D1-Rows-Read", String(sum("rows_read")));
+  c.header("X-D1-Rows-Written", String(sum("rows_written")));
+}
 export const exportRoutes = new Hono<App>();
 exportRoutes.get("/", async (c) => {
   owner(c);
   const workspace = scope(c).workspace;
   const db = c.env.DB;
+  const active = " NOT IN (SELECT eventId FROM event_workflow WHERE deletedAt IS NOT NULL)";
   const results = await db.batch([
     statement(
       db,
@@ -168,10 +177,13 @@ exportRoutes.get("/", async (c) => {
       statement(
         db,
         "SELECT " +
-          Object.keys(schemas[table].shape).join(",") +
+          Object.keys(schemas[table].shape).map((key) =>
+            key === "dueDate" ? "(SELECT dueDate FROM event_workflow WHERE eventId=events.id) AS dueDate" : key,
+          ).join(",") +
           " FROM " +
           table +
-          " WHERE workspaceId=?",
+          " WHERE workspaceId=?" + (table === "events" ? " AND id" + active :
+            table.startsWith("event_") ? " AND eventId" + active : ""),
         workspace,
       ),
     ),
@@ -188,6 +200,7 @@ exportRoutes.get("/", async (c) => {
   const json = JSON.stringify(payload);
   if (new TextEncoder().encode(json).byteLength > backupJsonLimit)
     fail(413, "当前工作空间超过 8 MB 备份容量");
+  backupMetrics(c, results);
   return c.body(json, 200, { "Content-Type": "application/json; charset=utf-8" });
 });
 export const restore = new Hono<App>();
@@ -238,7 +251,7 @@ restore.post("/", async (c) => {
     ["INSERT INTO workspace_members VALUES (?,?,?)", workspace, user, "owner"],
   ];
   for (const table of tables) {
-    const fields = Object.keys(schemas[table].shape);
+    const fields = Object.keys(schemas[table].shape).filter((key) => key !== "dueDate");
     const extra =
       table === "events"
         ? ["createdBy", "updatedBy"]
@@ -281,6 +294,16 @@ restore.post("/", async (c) => {
     }
     write();
   }
-  await batch(db, [...queries, audit(user, "workspace.restore", workspace)]);
+  const deadlines = payload.events.flatMap((event) => event.dueDate
+    ? [{ id: maps.get("events")!.get(event.id), dueDate: event.dueDate }] : []);
+  for (let index = 0; index < deadlines.length; index += 1000) {
+    queries.push([
+      `INSERT INTO event_workflow(eventId,dueDate)
+       SELECT json_extract(value,'$.id'),json_extract(value,'$.dueDate') FROM json_each(?)`,
+      JSON.stringify(deadlines.slice(index, index + 1000)),
+    ]);
+  }
+  const restored = await batch(db, [...queries, audit(user, "workspace.restore", workspace)]);
+  backupMetrics(c, restored);
   return c.json({ id: workspace, name: targetName }, 201);
 });

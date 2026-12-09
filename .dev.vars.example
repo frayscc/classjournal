@@ -1,3 +1,6 @@
 BETTER_AUTH_SECRET=replace-with-a-random-local-secret-at-least-32-characters
 BETTER_AUTH_URL=http://localhost:5173
 PASSKEY_RP_ID=localhost
+
+# Use an independent random secret in production and keep it stable.
+PASSWORD_PEPPER=local-only-password-pepper-not-for-production

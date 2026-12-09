@@ -60,6 +60,8 @@ export type Filters = {
   tag: string;
   student: string;
   status: string;
+  classId?: string;
+  due?: string;
   q: string;
   praise: string;
   pending: string;
@@ -136,6 +138,15 @@ export function cloneDraft(entry: Entry, copy = false): Draft {
     tagIds: entry.tagIds,
   };
 }
+const eventTemplates = [
+  { name: "请假", tag: "事假", status: "todo", body: "请假起止：\n家长联系情况：" },
+  { name: "迟到", tag: "迟到", status: "none", body: "到校时间：\n原因：" },
+  { name: "家校沟通", tag: "电话沟通", status: "doing", body: "沟通事项：\n约定与后续安排：" },
+] as const;
+const repeatOptions = [
+  ["studentIds", "学生"], ["tagIds", "标签"], ["time", "沿用时间"],
+] as const;
+
 export type SuspendedDraft = { draft: Draft; quickText: string; quick: boolean };
 const toggle = (items: string[], id: string) =>
   items.includes(id) ? items.filter((item) => item !== id) : [...items, id];
@@ -309,6 +320,7 @@ export function EventEditor({
   startInQuick = false,
   resume,
   onSuspend,
+  lastSaved,
 }: {
   ctx: JournalContext;
   initial: Draft;
@@ -318,6 +330,7 @@ export function EventEditor({
   onClose: () => void;
   resume?: SuspendedDraft;
   onSuspend?: (value: SuspendedDraft) => void;
+  lastSaved?: Draft;
 }) {
   const [draft, setDraft] = useState(resume?.draft ?? initial),
     [baseline, setBaseline] = useState(initial),
@@ -332,7 +345,8 @@ export function EventEditor({
     [studentQ, setStudentQ] = useState(""),
     [tagQ, setTagQ] = useState(""),
     [more, setMore] = useState(!!initial.id),
-    [continuous, setContinuous] = useState(false);
+    [continuous, setContinuous] = useState(false),
+    [repeat, setRepeat] = useState<string[]>(["studentIds", "tagIds"]);
   const { error, busy, run, setError } = useFormAction();
   const field = <K extends keyof Draft>(key: K, value: Draft[K]) =>
     setDraft((current) => ({ ...current, [key]: value }));
@@ -380,6 +394,18 @@ export function EventEditor({
     } else setQuickText(quickEntryText(draft, directory));
     setError(null);
     setMode(next);
+  }
+  function applyToDraft(apply: (value: Draft) => Draft) {
+    const current = mode === "quick" ? resolveQuick() : { errors: [], values: draft };
+    if (current.errors.length) {
+      setError(current.errors[0]);
+      return;
+    }
+    const updated = apply(current.values);
+    setDraft(updated);
+    if (mode === "quick") setQuickText(quickEntryText(updated, directory));
+    else setMore(true);
+    setError(null);
   }
   const quickPreview = mode === "quick" ? resolveQuick().values : null;
   function requestClose() {
@@ -475,6 +501,43 @@ export function EventEditor({
             文本快录 <kbd>⇧ N</kbd>
           </button>
         </div>
+        {!draft.id && (
+          <details>
+            <summary>常用模板{lastSaved ? "与上一条记录" : ""}</summary>
+            <div className="form-stack">
+              <div className="toolbar-actions">
+                {eventTemplates.map((template) => (
+                  <button type="button" className="button" key={template.name} onClick={() => applyToDraft((current) => {
+                    const tag = directory.tags.find((item) => item.name === template.tag);
+                    return {
+                      ...current,
+                      title: current.title || template.name,
+                      body: [current.body, template.body].filter(Boolean).join("\n\n").slice(0, 12000),
+                      status: current.status === "none" ? template.status : current.status,
+                      tagIds: tag && current.tagIds.length < 40 ? [...new Set([...current.tagIds, tag.id])] : current.tagIds,
+                    };
+                  })}>{template.name}</button>
+                ))}
+              </div>
+              {lastSaved && (
+                <div className="toolbar-actions">
+                  {repeatOptions.map(([id, title]) => (
+                    <label className="check" key={id}><input type="checkbox" checked={repeat.includes(id)}
+                      onChange={() => setRepeat(toggle(repeat, id))} />{title}</label>
+                  ))}
+                  <button className="button" type="button" disabled={!repeat.length} onClick={() => applyToDraft((current) => ({
+                    ...current,
+                    studentIds: repeat.includes("studentIds")
+                      ? lastSaved.studentIds.filter((id) => directory.students.some((item) => item.id === id)) : current.studentIds,
+                    tagIds: repeat.includes("tagIds")
+                      ? lastSaved.tagIds.filter((id) => directory.tags.some((item) => item.id === id)) : current.tagIds,
+                    time: repeat.includes("time") ? lastSaved.time : current.time,
+                  }))}>沿用上一条</button>
+                </div>
+              )}
+            </div>
+          </details>
+        )}
         {quickPreview ? (
           <QuickEntry
             value={quickText}
@@ -875,6 +938,19 @@ export function EventDetail({
             </button>
           )}
         </div>
+        {ctx.editable ? (
+          <form className="toolbar-actions" key={record.dueDate ?? "no-deadline"} onSubmit={(event) => {
+            const values = submitValues(event);
+            void run(async () => {
+              await api(path + "/deadline", "PATCH", { dueDate: values.get("dueDate") || null });
+              await refresh();
+              ctx.notify("跟进截止日期已保存");
+            });
+          }}>
+            <label>跟进截止日期<input name="dueDate" type="date" defaultValue={record.dueDate ?? ""} /></label>
+            <button className="button" disabled={busy}>保存截止日期</button>
+          </form>
+        ) : record.dueDate && <p>跟进截止日期 {record.dueDate}</p>}
         {details.isLoading && <Loading />}
         <ErrorLine error={details.error} />
         {details.data?.followups.map((item) => (
@@ -921,7 +997,7 @@ export function EventDetail({
         <div className="modal-actions">
           {confirm ? (
             <>
-              <span className="danger-text">永久删除此事件和跟进？</span>
+              <span className="danger-text">将此事件及跟进移到回收站？</span>
               <button
                 className="button danger"
                 disabled={busy}
@@ -930,7 +1006,7 @@ export function EventDetail({
                     await api(path, "DELETE");
                     void refresh();
                     onClose();
-                    ctx.notify("事件已删除");
+                    ctx.notify("事件已移到回收站");
                   })
                 }
               >
@@ -998,11 +1074,13 @@ export function Timeline({
   onEntry,
   onAdd,
   onCalendar,
+  onDue,
 }: {
   ctx: JournalContext;
   onEntry: (entry: Entry) => void;
   onAdd: (date?: string) => void;
   onCalendar: (date: string) => void;
+  onDue: (filter: "today" | "overdue") => void;
 }) {
   const today = localDate(ctx.workspace.timezone);
   const [filters, setFilters] = useState(blankFilters),
@@ -1013,6 +1091,10 @@ export function Timeline({
     [bulkTag, setBulkTag] = useState(""),
     [deleting, setDeleting] = useState<string[] | null>(null);
   const data = useEntries(ctx.classBase + "/events", filters);
+  const deadlines = useQuery({
+    queryKey: ["deadline-summary", ctx.base],
+    queryFn: () => api<{ today: number; overdue: number }>(ctx.base + "/events/deadline-summary"),
+  });
   const { error, busy, run } = useFormAction();
   const start = month.slice(0, 7) + "-01",
     end = shiftDay(shiftMonth(start, 1), -1);
@@ -1047,7 +1129,7 @@ export function Timeline({
       setBulk(false);
       setDeleting(null);
       void refresh();
-      ctx.notify(action === "tag" ? "标签已添加" : "事件已删除");
+      ctx.notify(action === "tag" ? "标签已添加" : "事件已移到回收站");
     });
   }
   return (
@@ -1069,6 +1151,12 @@ export function Timeline({
             {ctx.classroom.archived ? " · 已归档" : ""}
           </p>
         </div>
+        {deadlines.data && (deadlines.data.today > 0 || deadlines.data.overdue > 0) && (
+          <div className="toolbar-actions">
+            <button className="button" onClick={() => onDue("today")}>今天到期 {deadlines.data.today} 条</button>
+            <button className="button" onClick={() => onDue("overdue")}>已经逾期 {deadlines.data.overdue} 条</button>
+          </div>
+        )}
         <div className="journal-toolbar">
           <div className="journal-tabs">
             <button
@@ -1178,18 +1266,18 @@ export function Timeline({
             </button>
             {deleting && (
               <Modal
-                title={`永久删除 ${deleting.length} 条事件？`}
+                title={`将 ${deleting.length} 条事件移到回收站？`}
                 onClose={() => { if (!busy) setDeleting(null); }}
               >
                 <div className="form-stack">
-                  <p>这些事件及其跟进记录将永久删除。</p>
+                  <p>这些事件及跟进可在回收站恢复。</p>
                   <ErrorLine error={error} />
                   <div className="toolbar-actions">
                     <button className="button" disabled={busy} onClick={() => setDeleting(null)}>
                       返回检查
                     </button>
                     <button className="button danger" disabled={busy} onClick={() => void batchEdit("delete", deleting)}>
-                      确认永久删除
+                      移到回收站
                     </button>
                   </div>
                 </div>

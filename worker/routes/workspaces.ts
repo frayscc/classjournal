@@ -83,21 +83,26 @@ workspaceRoutes.get("/classes", async (c) => {
 });
 workspaceRoutes.post("/classes", async (c) => {
   owner(c);
-  const input = await body(c, classroom);
-  const id = uid();
-  await statement(
-    c.env.DB,
-    "INSERT INTO classes VALUES (?,?,?,?,?,?,?,?)",
-    id,
-    scope(c).workspace,
-    input.name,
-    input.year,
-    input.grade,
-    input.color,
-    input.icon,
-    input.archived,
-  ).run();
-  return c.json({ id }, 201);
+  const input = await body(c, classroom.extend({ sourceClassId: id.optional() }));
+  const classId = uid();
+  const workspace = scope(c).workspace;
+  const db = c.env.DB;
+  if (input.sourceClassId && !await first(db,
+    "SELECT 1 FROM classes WHERE workspaceId=? AND id=?", workspace, input.sourceClassId))
+    fail(404, "未找到上一学期班级");
+  const [created, copied] = await batch(db, [
+    [
+      "INSERT INTO classes VALUES (?,?,?,?,?,?,?,?)",
+      classId, workspace, input.name, input.year, input.grade, input.color, input.icon, input.archived,
+    ],
+    ...(input.sourceClassId ? [[
+      `INSERT INTO class_enrollments(workspaceId,classId,studentId,number,groupName,state)
+       SELECT workspaceId,?,studentId,number,groupName,'active' FROM class_enrollments
+       WHERE workspaceId=? AND classId=? AND state='active'`,
+      classId, workspace, input.sourceClassId,
+    ] as [string, string, string, string], audit(actor(c).id, "class.rollover", classId)] : []),
+  ]);
+  return c.json({ id: classId, copied: copied?.meta.changes ?? 0 }, created.meta.changes ? 201 : 409);
 });
 workspaceRoutes.patch("/classes/:classId", async (c) => {
   owner(c);

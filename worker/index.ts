@@ -8,7 +8,7 @@ import {
   workspaceRequired,
   type App,
 } from "./context";
-import { localDate } from "../shared/model";
+import { localDate, TRASH_DAYS } from "../shared/model";
 import { backupJsonLimit } from "../shared/backup";
 import { all, batch, discardExpiredEnrollments, statement } from "./db/access";
 import { onboarding, platform, profile } from "./routes/accounts";
@@ -64,8 +64,8 @@ app.use("/api/*", (c, next) =>
 );
 app.use("/api/*", async (c, next) => {
   const path = c.req.path;
-  const limiting = path.startsWith("/api/invitations/") || path === "/api/profile/verify-email"
-    ? "invite"
+  const limiting = path === "/api/auth/sign-in/email" || path === "/api/invitations/password-reset" ? "password" : path === "/api/profile/verify-email" ? "verification" : path.startsWith("/api/invitations/")
+    ? path
     : path.startsWith("/api/auth/passkey/") &&
         !path.endsWith("/list-user-passkeys")
       ? "passkey"
@@ -81,7 +81,22 @@ app.use("/api/*", async (c, next) => {
     key,
     bucket,
   ).first<{ hits: number }>();
-  if (counter && counter.hits > (limiting === "invite" ? 20 : 60)) {
+  if (limiting === "password" && counter && counter.hits <= 8) {
+    const { email } = await c.req.raw.clone().json<{ email?: unknown }>().catch(() => ({ email: undefined }));
+    if (typeof email === "string" && email.length <= 254) {
+      const accountKey = await digest("password-account:" + email.toLowerCase().trim());
+      const accountBucket = Math.floor(bucket / 15) * 15;
+      const account = await statement(c.env.DB,
+        `INSERT INTO rate_limits VALUES (?,?,1) ON CONFLICT(key) DO UPDATE SET
+         hits=CASE WHEN bucket=excluded.bucket THEN hits+1 ELSE 1 END,bucket=excluded.bucket RETURNING hits`,
+        accountKey, accountBucket).first<{ hits: number }>();
+      if (account && account.hits > 16) {
+        c.header("Retry-After", String((accountBucket + 15 - bucket) * 60));
+        return c.json({ error: "操作过于频繁，请稍后再试" }, 429);
+      }
+    }
+  }
+  if (counter && counter.hits > (limiting === "password" ? 8 : limiting === "passkey" ? 60 : 20)) {
     c.header("Retry-After", "60");
     return c.json({ error: "操作过于频繁，请稍后再试" }, 429);
   }
@@ -102,11 +117,14 @@ const allowedAuth = new Set([
   "POST /passkey/update-passkey",
   "GET /get-session",
   "POST /sign-out",
+  "POST /sign-in/email",
 ]);
 app.all("/api/auth/*", async (c) => {
   const route = c.req.path.slice("/api/auth".length);
   if (!allowedAuth.has(c.req.method + " " + route))
     return c.json({ error: "此认证操作不可用" }, 404);
+  if (route === "/sign-in/email" && !c.env.PASSWORD_PEPPER)
+    return c.json({ error: "密码登录尚未启用" }, 503);
   return authFor(c.env).handler(c.req.raw);
 });
 app.route("/api/invitations", onboarding);
@@ -170,6 +188,7 @@ async function cleanup(env: Env) {
     ),
     statement(env.DB, "DELETE FROM verification WHERE expires_at<?", now),
     statement(env.DB, "DELETE FROM session WHERE expires_at<?", now),
+    statement(env.DB, "DELETE FROM events WHERE id IN (SELECT eventId FROM event_workflow WHERE deletedAt<=?)", now-TRASH_DAYS*86_400_000),
     statement(
       env.DB,
       "DELETE FROM audit_logs WHERE created_at<?",
@@ -193,7 +212,8 @@ async function cleanup(env: Env) {
     await statement(
       env.DB,
       `DELETE FROM events WHERE rowid IN (SELECT e.rowid FROM json_each(?) j
-      JOIN events e ON e.workspaceId=json_extract(j.value,'$.id') AND e.date<json_extract(j.value,'$.date'))`,
+      JOIN events e ON e.workspaceId=json_extract(j.value,'$.id') AND e.date<json_extract(j.value,'$.date')
+      WHERE NOT EXISTS (SELECT 1 FROM event_workflow w WHERE w.eventId=e.id AND w.deletedAt IS NOT NULL))`,
       JSON.stringify(cutoffs),
     ).run();
   }

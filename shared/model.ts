@@ -146,11 +146,13 @@ export type Tag = Omit<
   "pinned" | "disabled" | "praise"
 > & { id: string; pinned: number; disabled: number; praise: number };
 export type Group = { id: string; name: string; position: number };
+export const TRASH_DAYS = 14;
 export type Entry = z.infer<typeof eventInput> & {
   id: string;
   classId: string;
   createdAt: number;
   updatedAt: number;
+  dueDate?: string | null;
   students: { id: string; name: string }[];
   tags: Tag[];
 };

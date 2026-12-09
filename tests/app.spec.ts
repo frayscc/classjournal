@@ -186,6 +186,40 @@ test("虚拟通行密钥、邀请、租户隔离和班级日志闭环", async ({
   ).toBeTruthy();
   expect((await checkInvite(revokeUrl)).status()).toBe(404);
 
+  const passwordEmail = "password-teacher@example.test";
+  const passwordInvite = await (
+    await admin.post("/api/platform/invitations", { headers, data: { ...create, email: passwordEmail } })
+  ).json();
+  const passwordContext = await browser.newContext({ baseURL: origin });
+  const passwordPage = await passwordContext.newPage();
+  await passwordPage.goto(passwordInvite.url);
+  await passwordPage.getByLabel("姓名", { exact: true }).fill("密码教师");
+  await passwordPage.getByLabel("邮箱", { exact: true }).fill(passwordEmail);
+  await passwordPage.getByLabel("邮箱核验码").fill(passwordInvite.code);
+  const password = await passwordPage.getByLabel("系统生成的强密码").inputValue();
+  expect(password).toMatch(/^[a-f0-9]{36}$/);
+  await passwordPage.getByRole("button", { name: "注册并使用密码登录" }).click();
+  const passwordApi = passwordPage.request;
+  await expect(passwordPage.getByRole("heading", { name: "班级时间轴" })).toBeVisible();
+  const passwordTeacher = await (await passwordApi.get("/api/profile")).json();
+  expect(passwordTeacher).toMatchObject({ role: "teacher", emailVerified: true, hasPassword: true, fresh: false });
+  expect((await passwordApi.get("/api/platform")).status()).toBe(403);
+  const recoveryPath = "/api/platform/users/" + passwordTeacher.id + "/password-reset";
+  const newPassword = "虚构测试密码-Password-After-Reset-983!";
+  const resetGrant = await (await admin.post(recoveryPath, { headers })).json();
+  const resetPassword = () => request.post("/api/invitations/password-reset", {
+    headers, data: { email: passwordEmail, code: resetGrant.code, password: newPassword },
+  });
+  expect((await resetPassword()).status()).toBe(200);
+  expect((await resetPassword()).status()).toBe(400);
+  expect((await passwordApi.get("/api/profile")).status()).toBe(401);
+  const signInPassword = (email: string, password: string) =>
+    passwordApi.post("/api/auth/sign-in/email", { headers, data: { email, password } });
+  expect((await signInPassword("admin@example.test", password)).status()).toBe(401);
+  expect((await signInPassword(passwordEmail, password)).status()).toBe(401);
+  expect((await signInPassword(passwordEmail, newPassword)).status()).toBe(200);
+  await passwordContext.close();
+
   const teacherContext = await browser.newContext({ baseURL: origin });
   const teacherPage = await teacherContext.newPage();
   await authenticator(teacherPage);
@@ -465,6 +499,12 @@ test("虚拟通行密钥、邀请、租户隔离和班级日志闭环", async ({
     404,
   );
 
+  const deadlinePath = classBase + "/events/" + eventId + "/deadline";
+  const deadline = await admin.patch(deadlinePath, { headers, data: { dueDate: today } });
+  expect(deadline.ok(), await deadline.text()).toBeTruthy();
+  expect((await (await admin.get(base + "/events?due=today")).json()).entries.map((row: { id: string }) => row.id))
+    .toEqual([eventId]);
+
   await page.getByRole("button", { name: /晨读记录/ }).click();
   const drawer = page.getByRole("dialog");
   await drawer.getByRole("button", { name: "添加跟进" }).click();
@@ -504,6 +544,24 @@ test("虚拟通行密钥、邀请、租户隔离和班级日志闭环", async ({
       await teacher.delete(classBase + "/events/" + eventId, { headers })
     ).status(),
   ).toBe(403);
+  const trashPath = classBase + "/events/trash";
+  expect((await teacher.get(trashPath)).status()).toBe(403);
+  expect((await teacher.patch(deadlinePath, { headers, data: { dueDate: today } })).status()).toBe(403);
+  const editorPermissions = await admin.put(base + "/members", {
+    headers, data: { email: create.email, role: "editor", permissions: [{ classId, role: "editor" }] },
+  });
+  expect(editorPermissions.ok()).toBeTruthy();
+  expect((await teacher.patch(deadlinePath, { headers, data: { dueDate: today } })).status()).toBe(200);
+  expect((await teacher.delete(classBase + "/events/" + eventId, { headers })).status()).toBe(200);
+  expect((await admin.get(classBase + "/events/" + eventId)).status()).toBe(404);
+  const deletedBackup = await (await admin.get(base + "/backup")).json();
+  expect(deletedBackup.events).toHaveLength(0);
+  expect(deletedBackup.event_followups).toHaveLength(0);
+  expect((await (await admin.get(trashPath)).json()).map((row: { id: string }) => row.id)).toEqual([eventId]);
+  expect((await admin.post(classBase + "/events/" + eventId + "/restore", { headers })).status()).toBe(200);
+  const restoredEvent = await (await admin.get(classBase + "/events/" + eventId)).json();
+  expect(restoredEvent.entry).toMatchObject({ dueDate: today, studentIds: posted[0].studentIds });
+  expect(restoredEvent.followups).toHaveLength(1);
   const backup = await (await admin.get(base + "/backup")).json();
   const preview = await (
     await admin.post("/api/restore", {
@@ -522,6 +580,7 @@ test("虚拟通行密钥、邀请、租户隔离和班级日志闭环", async ({
     await admin.get("/api/workspaces/" + restoredId + "/backup")
   ).json();
   expect(restoredBackup.event_students).toHaveLength(2);
+  expect(restoredBackup.events[0].dueDate).toBe(today);
   expect(
     restoredBackup.students.find(
       (row: { name: string }) => row.name === "陈小禾",
@@ -691,7 +750,7 @@ test("虚拟通行密钥、邀请、租户隔离和班级日志闭环", async ({
   await page.getByRole("button", { name: "批量", exact: true }).click();
   await page.getByRole("checkbox", { name: /选择 体育课请假/ }).check();
   await page.getByRole("button", { name: "删除", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "永久删除 1 条事件？" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "将 1 条事件移到回收站？" })).toBeVisible();
   await page.getByRole("button", { name: "返回检查" }).click();
   await page.getByRole("checkbox", { name: /选择 体育课请假/ }).uncheck();
   await expect(page.getByRole("button", { name: "删除", exact: true })).toBeDisabled();
@@ -720,6 +779,33 @@ test("虚拟通行密钥、邀请、租户隔离和班级日志闭环", async ({
     .toMatchObject({ name: "虚构新学生", groupName: "绿组" });
   await page.getByRole("navigation", { name: "主导航" })
     .getByRole("button", { name: "时间轴", exact: true }).click();
+
+  const rollover = await admin.post(base + "/classes", {
+    headers, data: { ...classPayload, name: "虚构新学期", sourceClassId: classId },
+  });
+  expect(rollover.status(), await rollover.text()).toBe(201);
+  const nextClass = base + "/classes/" + (await rollover.json()).id;
+  const nextRoster = await (await admin.get(nextClass + "/students")).json();
+  expect(nextRoster.find((row: { id: string }) => row.id === roster[0].id).groupName).toBe("蓝组");
+  expect((await (await admin.get(nextClass + "/events")).json()).entries).toHaveLength(0);
+  expect((await teacher.get(nextClass + "/events")).status()).toBe(404);
+
+  await page.keyboard.press("Shift+KeyN");
+  await page.getByText("常用模板与上一条记录", { exact: true }).click();
+  await page.getByRole("button", { name: "沿用上一条" }).click();
+  await expect(page.getByRole("textbox", { name: "文本内容" })).toHaveValue(/@陈小禾/);
+  await page.getByRole("dialog").getByRole("button", { name: "迟到", exact: true }).click();
+  await expect(page.getByRole("textbox", { name: "文本内容" })).toHaveValue(/到校时间/);
+  await page.getByRole("button", { name: "取消", exact: true }).click();
+  await page.getByRole("button", { name: "放弃修改" }).click();
+
+  await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "跟进", exact: true }).click();
+  await page.getByRole("button", { name: "班级周报" }).click();
+  await page.getByRole("checkbox", { name: "选择 晨读记录" }).check();
+  await page.getByRole("button", { name: "生成周报草稿" }).click();
+  await expect(page.getByLabel("周报草稿")).toHaveValue(/1 条跟进/);
+  expect(await page.getByLabel("周报草稿").inputValue()).not.toContain("陈小禾");
+  await page.getByRole("navigation", { name: "主导航" }).getByRole("button", { name: "时间轴", exact: true }).click();
 
   for (const [width, height, label] of [
     [1440, 900, "desktop"],

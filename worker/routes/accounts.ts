@@ -2,11 +2,13 @@ import { Hono } from "hono";
 import { z } from "zod";
 import { name } from "../../shared/model";
 import { actor, admin, body, param, type App } from "../context";
-import { digest, randomToken } from "../auth";
+import { attempt, digest, randomToken } from "../auth";
+import { passwordHasher, passwordInput } from "../auth/password";
 import {
   all,
   audit,
   batch,
+  createWorkspace,
   discardExpiredEnrollments,
   fail,
   first,
@@ -22,9 +24,10 @@ async function invitation(db: D1Database, value: string) {
     email: string | null;
     codeHash: string | null;
     recovery: string | null;
+    role: "teacher" | "admin";
   }>(
     db,
-    `SELECT id,email,code_hash AS codeHash,recovery_user AS recovery FROM invitations WHERE token_hash=?
+    `SELECT id,email,code_hash AS codeHash,recovery_user AS recovery,role FROM invitations WHERE token_hash=?
       AND expires_at>? AND used_at IS NULL AND revoked_at IS NULL`,
     await digest(value),
     Date.now(),
@@ -35,7 +38,8 @@ async function invitation(db: D1Database, value: string) {
 onboarding.post("/check", async (c) => {
   const { token } = await body(c, z.object({ token: invitationToken }));
   const invite = await invitation(c.env.DB, token);
-  return c.json({ bound: !!invite.email, recovery: !!invite.recovery });
+  return c.json({ bound: !!invite.email, recovery: !!invite.recovery,
+    password: !!c.env.PASSWORD_PEPPER && !!invite.email && !invite.recovery && invite.role === "teacher" });
 });
 onboarding.post("/start", async (c) => {
   const input = await body(
@@ -85,6 +89,70 @@ onboarding.post("/start", async (c) => {
   return c.json({ proof });
 });
 
+const passwordReset = (user: string) => "manual-password:" + user;
+const resetCode = z.string().trim().regex(/^[a-f0-9]{32}$/i);
+onboarding.post("/password", async (c) => {
+  const pepper = c.env.PASSWORD_PEPPER;
+  if (!pepper) fail(503, "密码登录尚未启用");
+  const { proof, password } = await body(c, z.object({ proof: invitationToken, password: passwordInput }));
+  const db = c.env.DB;
+  let registration: Awaited<ReturnType<typeof attempt>>;
+  try { registration = await attempt(db, proof); }
+  catch { return fail(400, "邀请已过期，请重新打开邀请"); }
+  if (registration.role !== "teacher" || !registration.boundEmail || registration.recoveryUser)
+    fail(403, "此邀请需要使用通行密钥");
+  const key = registration.id;
+  const passwordHash = await passwordHasher(pepper).hash(password);
+  const now = Date.now();
+  try {
+    await batch(db, [
+      [`UPDATE invitations SET used_at=? WHERE id=? AND revoked_at IS NULL AND used_at IS NULL
+         AND expires_at>? AND EXISTS (SELECT 1 FROM enrollment_attempts WHERE hash=? AND expires_at>?)`,
+       now, key, now, await digest(proof), now],
+      [`INSERT INTO user(id,name,email,email_verified,created_at,updated_at)
+        SELECT ?,?,?,1,?,? WHERE changes()>0`,
+       key, registration.name, registration.email, now, now],
+      ["INSERT INTO platform_users VALUES (?,'teacher','active',?)", key, key],
+      ["INSERT INTO account(id,account_id,provider_id,user_id,password,created_at,updated_at) VALUES (?,?,'credential',?,?,?,?)",
+       uid(), key, key, passwordHash, now, now],
+      ...createWorkspace(uid(), key, "个人工作空间", "Asia/Shanghai", 0),
+      audit(key, "account.create", key),
+    ]);
+  } catch { return fail(409, "邀请已使用或邮箱已有账号"); }
+  return c.json({ ok: true }, 201);
+});
+onboarding.post("/password-reset", async (c) => {
+  const pepper = c.env.PASSWORD_PEPPER;
+  if (!pepper) fail(503, "密码登录尚未启用");
+  const { email, code, password } = await body(c, z.object({
+    email: z.email().max(254).transform((value) => value.toLowerCase()),
+    code: resetCode, password: passwordInput,
+  }));
+  const db = c.env.DB;
+  const user = await first<{ id: string }>(db, `SELECT u.id FROM user u JOIN platform_users p ON p.user_id=u.id
+    WHERE u.email=? AND u.email_verified=1 AND p.role='teacher' AND p.status='active'`, email);
+  if (!user) fail(400, "重置码有误或已过期");
+  const value = await digest(code.toLowerCase() + ":" + email);
+  const identifier = passwordReset(user.id);
+  if (!await first(db, "SELECT 1 FROM verification WHERE identifier=? AND value=? AND expires_at>?", identifier, value, Date.now()))
+    fail(400, "重置码有误或已过期");
+  const hash = await passwordHasher(pepper).hash(password);
+  const now = Date.now();
+  const [consumed] = await batch(db, [
+    [`DELETE FROM verification WHERE identifier=? AND value=? AND expires_at>?
+      AND EXISTS (SELECT 1 FROM user u JOIN platform_users p ON p.user_id=u.id
+       WHERE u.id=? AND u.email=? AND u.email_verified=1 AND p.role='teacher' AND p.status='active')`,
+      identifier, value, now, user.id, email],
+    [`INSERT INTO account(id,account_id,provider_id,user_id,password,created_at,updated_at)
+      SELECT ?,?,'credential',?,?,?,? WHERE changes()>0
+      ON CONFLICT(provider_id,account_id) DO UPDATE SET password=excluded.password,updated_at=excluded.updated_at`,
+      uid(), user.id, user.id, hash, now, now],
+    ["DELETE FROM session WHERE user_id=? AND changes()>0", user.id],
+  ]);
+  if (!consumed.meta.changes) fail(400, "重置码有误或已过期");
+  return c.json({ ok: true });
+});
+
 export const profile = new Hono<App>();
 const emailProof = (user: string) => "manual-email:" + user;
 profile.get("/", async (c) => {
@@ -98,6 +166,10 @@ profile.get("/", async (c) => {
     id: current.id,
     name: current.name,
     email: current.email,
+    passwordEnabled: !!c.env.PASSWORD_PEPPER,
+    hasPassword: current.role === "teacher" && !!c.env.PASSWORD_PEPPER && !!(await first(
+      c.env.DB, "SELECT 1 FROM account WHERE user_id=? AND provider_id='credential' AND password IS NOT NULL", current.id,
+    )),
     emailVerified: !!(await first(
       c.env.DB,
       "SELECT 1 FROM user WHERE id=? AND email_verified=1",
@@ -182,12 +254,17 @@ profile.delete("/passkeys/:id", async (c) => {
   const result = await statement(
     c.env.DB,
     `DELETE FROM passkey WHERE id=? AND user_id=?
-    AND (SELECT count(*) FROM passkey WHERE user_id=?)>1`,
+    AND ((SELECT count(*) FROM passkey WHERE user_id=?)>1 OR EXISTS (
+      SELECT 1 FROM platform_users p JOIN user u ON u.id=p.user_id
+      JOIN account a ON a.user_id=u.id AND a.provider_id='credential' AND a.password IS NOT NULL
+      WHERE p.user_id=passkey.user_id AND p.role='teacher' AND u.email_verified=1 AND ?
+    ))`,
     c.req.param("id"),
     actor(c).id,
     actor(c).id,
+    !!c.env.PASSWORD_PEPPER,
   ).run();
-  if (!result.meta.changes) fail(409, "请至少保留一把通行密钥");
+  if (!result.meta.changes) fail(409, "请至少保留一种登录方式");
   return c.json({ ok: true });
 });
 
@@ -214,6 +291,7 @@ platform.get("/", async (c) => {
   ]);
   return c.json({
     users: users.results,
+    passwordEnabled: !!c.env.PASSWORD_PEPPER,
     invites: invites.results,
     audits: audits.results,
     counts: counts.results[0],
@@ -274,6 +352,26 @@ platform.post("/invitations", async (c) => {
     url: new URL("/invite/#" + value, c.env.BETTER_AUTH_URL).href,
     code,
   });
+});
+platform.post("/users/:id/password-reset", async (c) => {
+  if (!c.env.PASSWORD_PEPPER) fail(503, "密码登录尚未启用");
+  const id = param(c, "id");
+  const db = c.env.DB;
+  const target = await first<{ email: string }>(db,
+    `SELECT u.email FROM user u JOIN platform_users p ON p.user_id=u.id
+     WHERE u.id=? AND u.email_verified=1 AND p.role='teacher' AND p.status='active'`, id);
+  if (!target) fail(409, "只有已启用且邮箱已核验的教师可重设密码");
+  const code = randomToken().slice(0, 32);
+  const now = Date.now();
+  const expiresAt = now + 60 * 60_000;
+  const identifier = passwordReset(id);
+  await batch(db, [
+    ["DELETE FROM verification WHERE identifier=?", identifier],
+    ["INSERT INTO verification VALUES (?,?,?,?,?,?)",
+      uid(), identifier, await digest(code + ":" + target.email), expiresAt, now, now],
+    audit(actor(c).id, "account.password_reset_issued", id),
+  ]);
+  return c.json({ code, email: target.email, expiresAt });
 });
 platform.delete("/invitations/:id", async (c) => {
   const id = param(c, "id");

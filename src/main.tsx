@@ -14,6 +14,7 @@ import {
   CalendarDays,
   ChevronDown,
   ChevronsUpDown,
+  ClipboardList,
   FolderPlus,
   LogOut,
   Plus,
@@ -56,6 +57,7 @@ import {
 } from "./features/journal";
 import { StudentPage, StudentProfile } from "./features/students";
 import { SearchPage } from "./features/explore";
+const Workbench = lazy(() => import("./features/workbench"));
 const StatisticsPage = lazy(() => import("./features/statistics"));
 import {
   ClassroomForm,
@@ -70,6 +72,7 @@ const views = [
   ["students", "学生", Users],
   ["calendar", "日历", CalendarDays],
   ["statistics", "统计", BarChart3],
+  ["workbench", "跟进", ClipboardList],
   ["settings", "设置", Settings],
 ] as const;
 type View = (typeof views)[number][0] | "platform" | "search";
@@ -88,11 +91,13 @@ function Shell({
     [classMenu, setClassMenu] = useState(false);
   const [workspaceForm, setWorkspaceForm] = useState(false),
     [classForm, setClassForm] = useState(false),
-    [selectedDay, setDay] = useState("");
+    [selectedDay, setDay] = useState(""),
+    [dueFilter, setDueFilter] = useState("");
   const [studentTarget, setStudentTarget] = useState<Target | null>(null),
     [entry, setEntry] = useState<Entry | null>(null),
     [draft, setDraft] = useState<Draft | null>(null),
     [suspended, setSuspended] = useState<Record<string, SuspendedDraft>>({}),
+    [lastSaved, setLastSaved] = useState<Record<string, Draft>>({}),
     [resume, setResume] = useState<SuspendedDraft>(),
     [startInQuick, setStartInQuick] = useState(false),
     [editClass, setEditClass] = useState(""),
@@ -181,6 +186,7 @@ function Shell({
     setClassMenu(false);
     setStudentTarget(null);
     setView(next);
+    setDueFilter("");
   }
   function changeWorkspace(id: string) {
     setWorkspace(id);
@@ -241,7 +247,7 @@ function Shell({
   const error =
     workspaces.error ?? classes.error ?? tagData.error ?? currentRoster.error;
   const needClass =
-    view !== "settings" && view !== "platform" && view !== "search";
+    view !== "settings" && view !== "platform" && view !== "search" && view !== "workbench";
   const ClassIcon = classroom ? classIcons[classroom.icon] : BookOpen;
   const [logoutConfirm, setLogoutConfirm] = useState(false);
   return (
@@ -519,6 +525,10 @@ function Shell({
               ctx={ctx}
               onEntry={setEntry}
               onAdd={openDraft}
+              onDue={(filter) => {
+                changeView("workbench");
+                setDueFilter(filter);
+              }}
               onCalendar={(day) => {
                 setDay(day);
                 changeView("calendar");
@@ -570,6 +580,12 @@ function Shell({
                 ctx={ctx}
                 classes={classes.data ?? []}
               />
+            </Suspense>
+          )}
+          {workspace && view === "workbench" && (
+            <Suspense fallback={<div className="page"><Loading /></div>}>
+              <Workbench key={base} base={base} workspace={workspace} classes={classes.data ?? []}
+                onEntry={setEntry} notify={notify} initialDue={dueFilter} />
             </Suspense>
           )}
           {base && view === "search" && (
@@ -648,6 +664,7 @@ function Shell({
       {classForm && workspace && (
         <ClassroomForm
           base={base}
+          sources={classes.data ?? []}
           onClose={() => setClassForm(false)}
           onSave={(id) => {
             changeClass(id);
@@ -671,6 +688,7 @@ function Shell({
           initial={draft}
           startInQuick={startInQuick}
           resume={resume}
+          lastSaved={lastSaved[detail.classBase]}
           recent={recent}
           onClose={() => {
             if (resume) {
@@ -686,6 +704,7 @@ function Shell({
             notify("草稿已保留，再次录入可继续编辑");
           }}
           onRecent={(item) => {
+            setLastSaved((current) => ({ ...current, [detail.classBase]: item }));
             if (resume) {
               setSuspended(({ [detail.classBase]: _saved, ...remaining }) => remaining);
               setResume(undefined);

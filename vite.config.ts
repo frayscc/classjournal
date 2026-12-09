@@ -20,6 +20,7 @@ export default defineConfig({
                   "local-e2e-secret-for-virtual-authenticator",
                 BETTER_AUTH_URL: "http://localhost:5181",
                 PASSKEY_RP_ID: "localhost",
+                PASSWORD_PEPPER: "local-e2e-only-password-pepper",
               },
             }),
           }

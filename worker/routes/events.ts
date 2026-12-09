@@ -5,7 +5,9 @@ import {
   date,
   eventInput,
   id,
+  localDate,
   status,
+  TRASH_DAYS,
   type Entry,
   type Followup,
 } from "../../shared/model";
@@ -40,6 +42,8 @@ const filters = z.object({
   q: z.string().trim().max(100).default(""),
   praise: z.enum(["1"]).optional(),
   pending: z.enum(["1"]).optional(),
+  classId: id.optional(),
+  due: z.enum(["today", "overdue"]).optional(),
   page: z.coerce.number().int().min(0).max(250000).default(0),
   pageSize: z.coerce.number().int().min(1).max(120).default(30),
 });
@@ -48,7 +52,9 @@ type EventRow = Omit<Entry, "studentIds" | "tagIds" | "students" | "tags"> & {
   students: string;
   tags: string;
 };
+const active = "NOT EXISTS (SELECT 1 FROM event_workflow w WHERE w.eventId=e.id AND w.deletedAt IS NOT NULL)";
 const entryFields = `e.id,e.classId,e.date,e.time,e.period,e.title,e.body,e.status,e.createdAt,e.updatedAt,
+  (SELECT dueDate FROM event_workflow w WHERE w.eventId=e.id) AS dueDate,
   (SELECT json_group_array(json_object('id',s.id,'name',s.name,'number',ce.number)) FROM event_students es
     JOIN students s ON es.studentId=s.id
     JOIN class_enrollments ce ON ce.studentId=es.studentId AND ce.classId=es.classId AND ce.workspaceId=es.workspaceId
@@ -71,10 +77,11 @@ function hydrate(row: EventRow): Entry {
     tagIds: tags.map((item) => item.id),
   };
 }
-function where(c: C, classId?: string) {
+async function where(c: C, classId?: string) {
   const f = parse(filters, c.req.query());
   const { workspace, role } = scope(c);
-  const matches = ["e.workspaceId=?"];
+  const matches = ["e.workspaceId=?", active];
+  classId ??= f.classId;
   const values: (string | number)[] = [workspace];
   if (classId) {
     matches.push("e.classId=?");
@@ -122,6 +129,11 @@ function where(c: C, classId?: string) {
     const q = f.q.toLowerCase();
     values.push(q, q, q, q, q, q, q, q);
   }
+  if (f.due) {
+    matches.push("e.status IN ('todo','doing') AND EXISTS (SELECT 1 FROM event_workflow w WHERE w.eventId=e.id AND w.dueDate" + (f.due === "today" ? "=" : "<") + "?)");
+    const workspaceRow = await first<{ timezone: string }>(c.env.DB, "SELECT timezone FROM workspaces WHERE id=?", workspace);
+    values.push(localDate(workspaceRow?.timezone));
+  }
   return {
     clause: matches.join(" AND "),
     values,
@@ -130,7 +142,7 @@ function where(c: C, classId?: string) {
   };
 }
 async function list(c: C, classId?: string) {
-  const { clause, values, page, pageSize } = where(c, classId);
+  const { clause, values, page, pageSize } = await where(c, classId);
   const rows = await all<EventRow>(
     c.env.DB,
     `SELECT ${entryFields} FROM events e WHERE ${clause}
@@ -145,7 +157,7 @@ async function list(c: C, classId?: string) {
   });
 }
 async function statistics(c: C, classId?: string) {
-  const { clause, values } = where(c, classId);
+  const { clause, values } = await where(c, classId);
   const base = `WITH filtered AS (SELECT e.id,e.date,e.status FROM events e WHERE ${clause})`;
   const db = c.env.DB;
   const [summary, tags, trend] = await db.batch([
@@ -208,7 +220,7 @@ function associationRows(
 async function eventInClass(c: C, eventId: string) {
   const result = await first<EventRow>(
     c.env.DB,
-    `SELECT ${entryFields} FROM events e WHERE e.workspaceId=? AND e.classId=? AND e.id=?`,
+    `SELECT ${entryFields} FROM events e WHERE e.workspaceId=? AND e.classId=? AND e.id=? AND ${active}`,
     scope(c).workspace,
     classroomScope(c).id,
     eventId,
@@ -219,6 +231,18 @@ async function eventInClass(c: C, eventId: string) {
 export const workspaceEvents = new Hono<App>();
 workspaceEvents.get("/", (c) => list(c));
 workspaceEvents.get("/stats", (c) => statistics(c));
+workspaceEvents.get("/deadline-summary", async (c) => {
+  const { workspace, role } = scope(c);
+  const zone = await first<{ timezone: string }>(c.env.DB, "SELECT timezone FROM workspaces WHERE id=?", workspace);
+  const today = localDate(zone?.timezone);
+  const counts = await first<{ today: number; overdue: number }>(c.env.DB,
+    `SELECT coalesce(sum(w.dueDate=?),0) AS today,coalesce(sum(w.dueDate<?),0) AS overdue
+     FROM event_workflow w JOIN events e ON e.id=w.eventId
+     WHERE w.dueDate<=? AND w.deletedAt IS NULL AND e.workspaceId=? AND e.status IN ('todo','doing')
+     AND (?='owner' OR EXISTS (SELECT 1 FROM class_members m WHERE m.classId=e.classId AND m.userId=?))`,
+    today, today, today, workspace, role, actor(c).id);
+  return c.json(counts ?? { today: 0, overdue: 0 });
+});
 workspaceEvents.get("/search-students", async (c) => {
   const { workspace, role } = scope(c);
   const { q } = parse(filters, c.req.query());
@@ -297,8 +321,7 @@ events.post("/bulk", async (c) => {
   const { workspace } = scope(c);
   const classId = classroomScope(c).id;
   const target = JSON.stringify(input.ids);
-  const limit =
-    "workspaceId=? AND classId=? AND id IN (SELECT value FROM json_each(?))";
+  const limit = "workspaceId=? AND classId=? AND id IN (SELECT value FROM json_each(?)) AND id NOT IN (SELECT eventId FROM event_workflow WHERE deletedAt IS NOT NULL)";
   const count = await first<{ total: number }>(
     c.env.DB,
     "SELECT count(*) AS total FROM events WHERE " + limit,
@@ -320,7 +343,7 @@ events.post("/bulk", async (c) => {
     fail(400, "请选择可用标签");
   const queries: Statement[] =
     input.action === "delete"
-      ? [["DELETE FROM events WHERE " + limit, workspace, classId, target]]
+      ? [[`INSERT INTO event_workflow(eventId,deletedAt) SELECT id,? FROM events WHERE ${limit} ON CONFLICT(eventId) DO UPDATE SET deletedAt=excluded.deletedAt`, Date.now(), workspace, classId, target]]
       : [
           [
             "INSERT OR IGNORE INTO event_tags SELECT workspaceId,id,? FROM events WHERE " +
@@ -343,6 +366,40 @@ events.post("/bulk", async (c) => {
     ...queries,
     audit(actor(c).id, "event.bulk." + input.action, classId),
   ]);
+  return c.json({ ok: true });
+});
+events.get("/trash", async (c) => {
+  editable(c);
+  const rows = await all<EventRow & { deletedAt: number }>(c.env.DB,
+    `SELECT ${entryFields},w.deletedAt FROM events e JOIN event_workflow w ON w.eventId=e.id
+    WHERE e.workspaceId=? AND e.classId=? AND w.deletedAt>? ORDER BY w.deletedAt DESC LIMIT 100`,
+    scope(c).workspace, classroomScope(c).id, Date.now()-TRASH_DAYS*86_400_000);
+  return c.json(rows.map(hydrate));
+});
+events.post("/:id/restore", async (c) => {
+  editable(c);
+  const eventId = param(c, "id");
+  const [restored] = await batch(c.env.DB, [
+    [`UPDATE event_workflow SET deletedAt=NULL WHERE eventId IN
+      (SELECT id FROM events WHERE workspaceId=? AND classId=? AND id=?) AND deletedAt>?`,
+      scope(c).workspace, classroomScope(c).id, eventId, Date.now()-TRASH_DAYS*86_400_000],
+    audit(actor(c).id, "event.restore", eventId),
+  ]);
+  if (!restored.meta.changes) fail(404, "未找到可恢复的事件");
+  return c.json({ ok: true });
+});
+events.patch("/:id/deadline", async (c) => {
+  editable(c);
+  const eventId = param(c, "id");
+  const { dueDate } = await body(c, z.object({ dueDate: date.nullable() }));
+  const [result] = await batch(c.env.DB, [
+    [`UPDATE events AS e SET updatedAt=max(?,updatedAt+1),updatedBy=?
+      WHERE workspaceId=? AND classId=? AND id=? AND ${active}`,
+      Date.now(), actor(c).id, scope(c).workspace, classroomScope(c).id, eventId],
+    [`INSERT INTO event_workflow(eventId,dueDate) SELECT ?,? WHERE changes()>0
+      ON CONFLICT(eventId) DO UPDATE SET dueDate=excluded.dueDate`, eventId, dueDate],
+  ]);
+  if (!result.meta.changes) fail(404, "未找到事件");
   return c.json({ ok: true });
 });
 events.get("/:id", async (c) => {
@@ -398,9 +455,11 @@ events.put("/:id", async (c) => {
 events.delete("/:id", async (c) => {
   editable(c);
   const eventId = param(c, "id");
+  await eventInClass(c, eventId);
   await batch(c.env.DB, [
     [
-      "DELETE FROM events WHERE workspaceId=? AND classId=? AND id=?",
+      `INSERT INTO event_workflow(eventId,deletedAt) SELECT id,? FROM events e WHERE workspaceId=? AND classId=? AND id=? AND ${active} ON CONFLICT(eventId) DO UPDATE SET deletedAt=excluded.deletedAt`,
+      Date.now(),
       scope(c).workspace,
       classroomScope(c).id,
       eventId,
@@ -424,7 +483,7 @@ events.post("/:id/followups", async (c) => {
   const workspace = scope(c).workspace;
   await batch(c.env.DB, [
     [
-      "INSERT INTO event_followups VALUES (?,?,?,?,?,?,?)",
+      `INSERT INTO event_followups SELECT ?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM events e WHERE id=? AND ${active})`,
       uid(),
       workspace,
       entry.id,
@@ -432,9 +491,10 @@ events.post("/:id/followups", async (c) => {
       input.status,
       input.occurredAt ?? now,
       actor(c).id,
+      entry.id,
     ],
     [
-      "UPDATE events SET status=?,updatedAt=max(?,updatedAt+1),updatedBy=? WHERE workspaceId=? AND id=?",
+      `UPDATE events AS e SET status=?,updatedAt=max(?,updatedAt+1),updatedBy=? WHERE workspaceId=? AND id=? AND ${active}`,
       input.status,
       now,
       actor(c).id,

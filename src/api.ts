@@ -51,6 +51,7 @@ export type Profile = {
   name: string;
   email: string;
   emailVerified: boolean;
+  hasPassword: boolean;
   role: "admin" | "teacher";
   theme: "system" | "light" | "dark";
   fresh: boolean;

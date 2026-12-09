@@ -1,3 +1,4 @@
+import { passwordHasher } from "./password";
 import { betterAuth } from "better-auth";
 import { APIError, createAuthMiddleware } from "better-auth/api";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
@@ -19,6 +20,7 @@ export type Env = {
   BETTER_AUTH_SECRET: string;
   BETTER_AUTH_URL: string;
   PASSKEY_RP_ID: string;
+  PASSWORD_PEPPER?: string;
 };
 export const digest = async (input: string) =>
   Array.from(
@@ -52,7 +54,7 @@ function invalidInvitation(): never {
     message: "邀请已失效，请重新打开邀请链接。",
   });
 }
-async function attempt(db: D1Database, context: unknown) {
+export async function attempt(db: D1Database, context: unknown) {
   if (typeof context !== "string" || !/^[a-f0-9]{64}$/.test(context))
     return invalidInvitation();
   const now = Date.now();
@@ -78,7 +80,14 @@ export function authFor(env: Env) {
       schema,
       transaction: false,
     }),
-    emailAndPassword: { enabled: false },
+    emailAndPassword: {
+      enabled: !!env.PASSWORD_PEPPER,
+      disableSignUp: true,
+      requireEmailVerification: true,
+      minPasswordLength: 15,
+      maxPasswordLength: 128,
+      password: passwordHasher(env.PASSWORD_PEPPER ?? ""),
+    },
     logger: { disabled: true },
     session: {
       expiresIn: 60 * 60 * 24 * 14,
@@ -92,6 +101,17 @@ export function authFor(env: Env) {
     rateLimit: { enabled: false },
     hooks: {
       before: createAuthMiddleware(async (ctx) => {
+        if (ctx.path === "/sign-in/email") {
+          const email = typeof ctx.body?.email === "string" ? ctx.body.email.toLowerCase() : "";
+          const teacher = await first(db,
+            `SELECT 1 FROM user u JOIN platform_users p ON p.user_id=u.id
+             WHERE u.email=? AND u.email_verified=1 AND p.role='teacher' AND p.status='active'`, email);
+          if (!teacher) {
+            if (typeof ctx.body?.password === "string" && ctx.body.password.length <= 128)
+              await ctx.context.password.hash(ctx.body.password);
+            throw new APIError("UNAUTHORIZED", { message: "邮箱或密码有误" });
+          }
+        }
         if (
           ctx.path === "/passkey/delete-passkey" ||
           ctx.path === "/passkey/update-passkey" ||
