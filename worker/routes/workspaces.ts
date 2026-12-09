@@ -253,12 +253,13 @@ workspaceRoutes.put("/members", async (c) => {
     }),
   );
   const workspace = scope(c).workspace;
-  const member = await first<{ id: string }>(
+  const member = await first<{ id: string; emailVerified: number }>(
     c.env.DB,
-    `SELECT u.id FROM user u JOIN platform_users p ON p.user_id=u.id WHERE u.email=? AND p.status='active'`,
+    `SELECT u.id,u.email_verified AS emailVerified FROM user u JOIN platform_users p ON p.user_id=u.id WHERE u.email=? AND p.status='active'`,
     input.email.toLowerCase(),
   );
   if (!member) fail(404, "该邮箱没有可用账号");
+  if (!member.emailVerified) fail(409, "该账号尚未核验邮箱，请联系平台管理员");
   if (
     await first(
       c.env.DB,

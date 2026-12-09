@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import ExcelJS from "exceljs";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -58,6 +59,8 @@ test("虚拟通行密钥、邀请、租户隔离和班级日志闭环", async ({
   const unauth = await request.get("/api/workspaces");
   expect(unauth.status()).toBe(401);
   expect(unauth.headers()["cache-control"]).toContain("no-store");
+  const release = await request.get("/api/release/migrations");
+  expect((await release.json()).migrations).toContain("0003_student_gender.sql");
   expect(
     (
       await request.post("/api/auth/sign-up/email", {
@@ -161,7 +164,7 @@ test("虚拟通行密钥、邀请、租户隔离和班级日志闭环", async ({
     contenders.map((candidate) => candidate.request.get("/api/profile")),
   );
   expect(wins.filter((result) => result.ok())).toHaveLength(1);
-  await Promise.all(racers.map((context) => context.close()));
+  const unverified = contenders[wins.findIndex((result) => result.ok())].request;
   const revokeIssue = await admin.post("/api/platform/invitations", {
     headers,
     data: { email: null, role: "teacher", hours: 1 },
@@ -434,6 +437,27 @@ test("虚拟通行密钥、邀请、租户隔离和班级日志闭环", async ({
   expect(posted).toHaveLength(1);
   expect(posted[0].studentIds).toHaveLength(2);
   const eventId = posted[0].id;
+  const unverifiedAccount = await (await unverified.get("/api/profile")).json();
+  const shareUnverified = () => admin.put(base + "/members", {
+    headers,
+    data: {
+      email: unverifiedAccount.email, role: "viewer",
+      permissions: [{ classId, role: "viewer" }],
+    },
+  });
+  expect((await shareUnverified()).status()).toBe(409);
+  const verificationPath = "/api/platform/users/" + unverifiedAccount.id + "/email-verification";
+  const initialProof = await (await admin.post(verificationPath, { headers })).json();
+  const verification = await admin.post(verificationPath, { headers });
+  expect(verification.ok(), await verification.text()).toBeTruthy();
+  const { code: emailCode } = await verification.json();
+  const verify = (code: string) => unverified.post("/api/profile/verify-email", { headers, data: { code } });
+  expect((await verify(initialProof.code)).status()).toBe(400);
+  expect((await verify(emailCode)).status()).toBe(200);
+  expect((await verify(emailCode)).status()).toBe(400);
+  expect((await shareUnverified()).status()).toBe(200);
+  expect((await unverified.get(classBase + "/events/" + eventId)).status()).toBe(200);
+  await Promise.all(racers.map((context) => context.close()));
   const stats = (await (await admin.get(classBase + "/events/stats")).json())
     .summary;
   expect(stats).toMatchObject({ total: 1, students: 2, links: 2, pending: 1 });
@@ -455,6 +479,13 @@ test("虚拟通行密钥、邀请、租户隔离和班级日志闭环", async ({
     ).json()
   ).entries;
   expect(byFollowup[0].id).toBe(eventId);
+  const stale = await admin.put(classBase + "/events/" + eventId, {
+    headers,
+    data: { date: data.date, title: "过时的修改", expectedAt: posted[0].updatedAt },
+  });
+  expect(stale.status(), await stale.text()).toBe(409);
+  const afterStale = await (await admin.get(classBase + "/events/" + eventId)).json();
+  expect(afterStale.entry).toMatchObject({ title: data.title, status: "done", studentIds: posted[0].studentIds });
 
   const share = await admin.put(base + "/members", {
     headers,
@@ -503,6 +534,40 @@ test("虚拟通行密钥、邀请、租户隔离和班级日志闭环", async ({
     data: { mode: "preview", backup: legacy },
   });
   expect(legacyPreview.status()).toBe(200);
+  const semester = {
+    ...backup,
+    events: [
+      ...backup.events,
+      ...Array.from({ length: 499 }, (_, index) => ({
+        ...backup.events[0],
+        id: randomUUID(),
+        title: "虚构学期日志 " + (index + 1),
+        body: "课堂练习记录。".repeat(450),
+      })),
+    ],
+  };
+  expect(Buffer.byteLength(JSON.stringify(semester))).toBeGreaterThan(4_000_000);
+  const semesterWorkspace = await admin.post("/api/restore", {
+    headers, data: { mode: "restore", backup: semester },
+  });
+  expect(semesterWorkspace.status(), await semesterWorkspace.text()).toBe(201);
+  const semesterId = (await semesterWorkspace.json()).id;
+  const exportResult = await admin.get("/api/workspaces/" + semesterId + "/backup");
+  expect(exportResult.ok(), await exportResult.text().then((body) => body.slice(0, 300))).toBeTruthy();
+  const semesterBackup = await exportResult.json();
+  const semesterPreview = await admin.post("/api/restore", {
+    headers, data: { mode: "preview", backup: semesterBackup },
+  });
+  expect((await semesterPreview.json()).counts.events).toBe(500);
+  const semesterRestored = await admin.post("/api/restore", {
+    headers, data: { mode: "restore", backup: semesterBackup },
+  });
+  expect(semesterRestored.status(), await semesterRestored.text()).toBe(201);
+  const semesterCopyId = (await semesterRestored.json()).id;
+  const semesterCopy = await (await admin.get("/api/workspaces/" + semesterCopyId + "/backup")).json();
+  expect(semesterCopy.events.find((row: { title: string }) => row.title === "虚构学期日志 499").body)
+    .toBe(semester.events.at(-1)?.body);
+  expect(semesterCopy.event_students).toHaveLength(2);
   expect(restoredBackup.event_followups[0].body).toContain("反馈");
   expect(restoredBackup.events[0].id).not.toBe(eventId);
 
@@ -598,6 +663,12 @@ test("虚拟通行密钥、邀请、租户隔离和班级日志闭环", async ({
   );
   await quick.getByRole("button", { name: /文本快录/ }).click();
   await expect(textInput).toBeFocused();
+  const draftText = await textInput.inputValue();
+  await quick.getByRole("button", { name: "取消", exact: true }).click();
+  await page.getByRole("button", { name: "保留草稿", exact: true }).click();
+  await expect(quick).toHaveCount(0);
+  await page.keyboard.press("Shift+KeyN");
+  await expect(textInput).toHaveValue(draftText);
   await textInput.press("Control+Enter");
   await expect(quick).toHaveCount(0);
   const quickSaved = (
@@ -617,6 +688,14 @@ test("虚拟通行密钥、邀请、租户隔离和班级日志闭环", async ({
   expect(quickSaved.tags.map((tag: { name: string }) => tag.name)).toEqual([
     "体育课请假",
   ]);
+  await page.getByRole("button", { name: "批量", exact: true }).click();
+  await page.getByRole("checkbox", { name: /选择 体育课请假/ }).check();
+  await page.getByRole("button", { name: "删除", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "永久删除 1 条事件？" })).toBeVisible();
+  await page.getByRole("button", { name: "返回检查" }).click();
+  await page.getByRole("checkbox", { name: /选择 体育课请假/ }).uncheck();
+  await expect(page.getByRole("button", { name: "删除", exact: true })).toBeDisabled();
+  await page.getByRole("button", { name: "完成", exact: true }).click();
 
   for (const [width, height, label] of [
     [1440, 900, "desktop"],

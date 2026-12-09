@@ -182,20 +182,26 @@ function associationRows(
   classId: string,
   event: string,
   input: z.output<typeof eventInput>,
+  expectedAt?: number,
 ): Statement[] {
+  const guard = expectedAt === undefined ? "" :
+    " WHERE EXISTS (SELECT 1 FROM events WHERE id=? AND updatedAt=?)";
+  const version = expectedAt === undefined ? [] : [event, expectedAt];
   return [
     [
-      "INSERT OR IGNORE INTO event_students SELECT ?,?,?,value FROM json_each(?)",
+      "INSERT OR IGNORE INTO event_students SELECT ?,?,?,value FROM json_each(?)" + guard,
       workspace,
       classId,
       event,
       JSON.stringify(input.studentIds),
+      ...version,
     ],
     [
-      "INSERT OR IGNORE INTO event_tags SELECT ?,?,value FROM json_each(?)",
+      "INSERT OR IGNORE INTO event_tags SELECT ?,?,value FROM json_each(?)" + guard,
       workspace,
       event,
       JSON.stringify(input.tagIds),
+      ...version,
     ],
   ];
 }
@@ -325,7 +331,7 @@ events.post("/bulk", async (c) => {
             target,
           ],
           [
-            "UPDATE events SET updatedAt=?,updatedBy=? WHERE " + limit,
+            "UPDATE events SET updatedAt=max(?,updatedAt+1),updatedBy=? WHERE " + limit,
             Date.now(),
             actor(c).id,
             workspace,
@@ -354,12 +360,23 @@ events.put("/:id", async (c) => {
   editable(c);
   const eventId = param(c, "id");
   await eventInClass(c, eventId);
-  const input = await body(c, eventInput);
+  const input = await body(c, eventInput.and(z.object({
+    expectedAt: z.number().int().nonnegative(),
+  })));
   const workspace = scope(c).workspace;
   const classId = classroomScope(c).id;
-  await batch(c.env.DB, [
+  const updates = await batch(c.env.DB, [
     [
-      "UPDATE events SET date=?,time=?,period=?,title=?,body=?,status=?,updatedBy=?,updatedAt=? WHERE workspaceId=? AND classId=? AND id=?",
+      "DELETE FROM event_students WHERE workspaceId=? AND classId=? AND eventId=? AND EXISTS (SELECT 1 FROM events WHERE id=? AND updatedAt=?)",
+      workspace, classId, eventId, eventId, input.expectedAt,
+    ],
+    [
+      "DELETE FROM event_tags WHERE workspaceId=? AND eventId=? AND EXISTS (SELECT 1 FROM events WHERE id=? AND updatedAt=?)",
+      workspace, eventId, eventId, input.expectedAt,
+    ],
+    ...associationRows(workspace, classId, eventId, input, input.expectedAt),
+    [
+      "UPDATE events SET date=?,time=?,period=?,title=?,body=?,status=?,updatedBy=?,updatedAt=max(?,updatedAt+1) WHERE workspaceId=? AND classId=? AND id=? AND updatedAt=?",
       input.date,
       input.time,
       input.period,
@@ -371,20 +388,11 @@ events.put("/:id", async (c) => {
       workspace,
       classId,
       eventId,
+      input.expectedAt,
     ],
-    [
-      "DELETE FROM event_students WHERE workspaceId=? AND classId=? AND eventId=?",
-      workspace,
-      classId,
-      eventId,
-    ],
-    [
-      "DELETE FROM event_tags WHERE workspaceId=? AND eventId=?",
-      workspace,
-      eventId,
-    ],
-    ...associationRows(workspace, classId, eventId, input),
   ]);
+  if (!updates.at(-1)?.meta.changes)
+    fail(409, "这条事件已有更新。请保留当前内容，重新打开事件后再编辑");
   return c.json({ id: eventId });
 });
 events.delete("/:id", async (c) => {
@@ -426,7 +434,7 @@ events.post("/:id/followups", async (c) => {
       actor(c).id,
     ],
     [
-      "UPDATE events SET status=?,updatedAt=?,updatedBy=? WHERE workspaceId=? AND id=?",
+      "UPDATE events SET status=?,updatedAt=max(?,updatedAt+1),updatedBy=? WHERE workspaceId=? AND id=?",
       input.status,
       now,
       actor(c).id,

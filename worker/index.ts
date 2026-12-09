@@ -9,7 +9,8 @@ import {
   type App,
 } from "./context";
 import { localDate } from "../shared/model";
-import { batch, discardExpiredEnrollments, statement } from "./db/access";
+import { backupJsonLimit } from "../shared/backup";
+import { all, batch, discardExpiredEnrollments, statement } from "./db/access";
 import { onboarding, platform, profile } from "./routes/accounts";
 import { workspaceRoutes, workspaces } from "./routes/workspaces";
 import { students } from "./routes/students";
@@ -50,16 +51,20 @@ app.use("/api/*", async (c, next) => {
     return c.json({ error: "请求来源无效" }, 403);
   return next();
 });
-app.use(
-  "/api/*",
-  bodyLimit({
-    maxSize: 4_000_000,
-    onError: (c) => c.json({ error: "请求文件过大" }, 413),
-  }),
+const requestLimit = bodyLimit({
+  maxSize: 4_000_000,
+  onError: (c) => c.json({ error: "请求文件过大" }, 413),
+});
+const restoreLimit = bodyLimit({
+  maxSize: backupJsonLimit + 100,
+  onError: (c) => c.json({ error: "备份超过 8 MB 恢复容量" }, 413),
+});
+app.use("/api/*", (c, next) =>
+  (c.req.path === "/api/restore" || c.req.path === "/api/restore/" ? restoreLimit : requestLimit)(c, next),
 );
 app.use("/api/*", async (c, next) => {
   const path = c.req.path;
-  const limiting = path.startsWith("/api/invitations/")
+  const limiting = path.startsWith("/api/invitations/") || path === "/api/profile/verify-email"
     ? "invite"
     : path.startsWith("/api/auth/passkey/") &&
         !path.endsWith("/list-user-passkeys")
@@ -81,6 +86,13 @@ app.use("/api/*", async (c, next) => {
     return c.json({ error: "操作过于频繁，请稍后再试" }, 429);
   }
   return next();
+});
+app.get("/api/release/migrations", async (c) => {
+  const applied = await all<{ name: string }>(
+    c.env.DB,
+    "SELECT name FROM d1_migrations ORDER BY name",
+  );
+  return c.json({ migrations: applied.map(({ name }) => name) });
 });
 const allowedAuth = new Set([
   "GET /passkey/generate-register-options",

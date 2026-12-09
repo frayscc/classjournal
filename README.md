@@ -23,6 +23,8 @@ pnpm dev
 
 文本快录示例 `@张三@李四 /now #体育课请假 已联系家长`。先输入学生、标签或指令，再写正文。输入 `@zs` 可按拼音首字母找人，候选用方向键切换，Enter 或 Tab 确认。`/now` 按工作空间时区填入当前日期和时间。`/date 2026-12-10`、`/time 08:30` 可指定时间，`/today`、`/yesterday` 可补录，`/todo`、`/done` 可设置处理状态。正文如果以 `@`、`#` 或 `/` 开头，在它前面加 `--` 和空格即可。
 
+关闭有未保存内容的新事件时，可以保留当前班级的草稿，再次打开录入窗口继续编辑。草稿只保存在当前页面内存中，刷新或退出后清除。同一事件在别处更新后，较早打开的表单保存时会收到冲突提示。
+
 ## 验证与预览
 
 ```sh
@@ -44,7 +46,9 @@ Playwright 使用独立本地 D1、虚拟 WebAuthn 设备和虚构数据，运�
 4. 初始化新环境时，运行 `pnpm invite:bootstrap --remote --env production --origin https://classjournal.smsteacher.cn`。命令通过 Wrangler 写入一次性邀请，终端输出的链接请按凭据处理。已开通管理员后，初始化命令停止签发首位管理员邀请。
 5. 用虚构班级在正式域名验证注册、通行密钥、新建事件与导出。用 Cloudflare 的运行指标确认生产 CPU、错误率与读写量。浏览器虚拟设备覆盖 WebAuthn 协议流程，实际设备和 Workers 免费计划的 CPU 表现须在部署后验收。
 
-GitHub Actions 在 PR 和主分支上执行构建与测试。现有 Worker 可从 Cloudflare 控制台的 Workers Builds 连接 GitHub 的 `main`，部署命令填写 `pnpm deploy`。若改用 GitHub Actions 发布，请先停用 Workers Builds，并设置仓库变量 `CLASSJOURNAL_DEPLOY_PROVIDER=github`。GitHub Actions 自动部署使用生产环境的 `CLOUDFLARE_API_TOKEN` Secret，以及仓库变量 `CLOUDFLARE_ACCOUNT_ID`、`CLOUDFLARE_D1_DATABASE_ID`、`CLASSJOURNAL_ORIGIN` 和 `CLASSJOURNAL_RP_ID`。部署工作流先校验配置和迁移，再发布。生产 Worker 中的 `BETTER_AUTH_SECRET` 单独配置，GitHub 构建不读取此值。初次使用可先手动部署并绑定自定义域名。
+GitHub Actions 在 PR 和主分支上执行构建与测试。现有 Worker 可从 Cloudflare 控制台的 Workers Builds 连接 GitHub 的 `main`，部署命令填写 `pnpm deploy`。Cloudflare 构建会等待同一个提交通过 GitHub 的 `checks`，再和线上 Worker 核对 D1 迁移。新增迁移时，先用 Wrangler 对生产 D1 执行迁移，再推送或重试构建。初次启用时，需先手动部署一次，让现有 Worker 能报告已应用的迁移。
+
+若改用 GitHub Actions 发布，请先停用 Workers Builds，并设置仓库变量 `CLASSJOURNAL_DEPLOY_PROVIDER=github`。GitHub Actions 自动部署使用生产环境的 `CLOUDFLARE_API_TOKEN` Secret，以及仓库变量 `CLOUDFLARE_ACCOUNT_ID`、`CLOUDFLARE_D1_DATABASE_ID`、`CLASSJOURNAL_ORIGIN` 和 `CLASSJOURNAL_RP_ID`。部署工作流先校验配置和迁移，再发布。生产 Worker 中的 `BETTER_AUTH_SECRET` 单独配置。
 
 ## 账号恢复和运维
 
@@ -56,12 +60,12 @@ GitHub Actions 在 PR 和主分支上执行构建与测试。现有 Worker 可�
 pnpm invite:bootstrap --remote --env production --origin https://classjournal.smsteacher.cn --recover USER_UUID --email teacher@example.com
 ```
 
-按绑定邮箱邀请的方式分开交付链接和核验码。恢复为原账号增加一把通行密钥并撤销旧会话。用户恢复后可在设置中删除丢失设备的密钥。只有使用邮箱核验的账号具有系统记录的已核验邮箱。为未核验邮箱的账号恢复前，维护者应通过学校既有渠道核实身份。
+按绑定邮箱邀请的方式分开交付链接和核验码。恢复为原账号增加一把通行密钥并撤销旧会话。用户恢复后可在设置中删除丢失设备的密钥。按邮箱授予工作空间和班级权限时，账号须先通过邮箱核验。已注册账号可由平台管理员在二次验证后生成补验码，人工发送到页面显示的邮箱。收件人登录后在「设置 → 个人」填写，核验码一小时有效。为未核验邮箱的账号恢复前，维护者应通过学校既有渠道核实身份。
 
 ## 名单、备份与隐私
 
 - 名单第一行为字段名，可用「姓名、学号、小组、备注、状态、性别」。姓名和学号必填。性别可填男、女或留空，也可在学生页批量设置。支持 UTF-8、GB18030 和带 BOM 的 UTF-16 CSV 以及 `.xlsx`。导入窗口提供 CSV 模板。单次最多 500 名学生，文件上限 3 MB。将学号列设为文本以保留前导零。浏览器完成 Excel 处理。
-- 工作空间备份包含班级、名单和历史关系、标签、事件及跟进。恢复前检查结构、冲突和关联，并创建新工作空间。成员授权须在恢复后重新授予，恢复记录的系统作者归到操作者。认证资料、会话、Secret 和平台审计不进入业务备份。浏览器预览支持约 3.8 MB 的文件，单批量超过 D1 请求容量的备份会提示失败。
+- 工作空间备份包含班级、名单和历史关系、标签、事件及跟进。恢复前检查结构、冲突和关联，并创建新工作空间。成员授权须在恢复后重新授予，恢复记录的系统作者归到操作者。认证资料、会话、Secret 和平台审计不进入业务备份。导出和恢复采用同一 8 MB JSON 容量上限。选取旧版带缩进的 JSON 时，可读取至 20 MB，按移除缩进后的体积判断能否恢复。
 - 归档班级保留历史并对班级记录实行只读。可以在工作空间设置配置自动清理事件的保留天数，定时任务按工作空间时区执行。永久删除会级联删除关联与跟进。已删除学生的资料和关联会移除，原有自由文本可能仍包含其信息，需按实际情况处理。
 - 敏感响应禁止缓存，应用不将日志持久化到浏览器。应用不接入行为追踪或外部 AI。审计记录采用操作元数据，保留 90 天。对下载的 Excel 和 JSON 应采用学校认可的保存与传输方式。
 - Cloudflare 云端部署可能涉及个人信息出境。使用者在录入真实学生信息前，应确认所在学校的管理规定、适用法律要求与获准的数据存储位置。关于地区部署及法律适用，请以学校批准的方案为准。

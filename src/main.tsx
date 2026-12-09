@@ -50,6 +50,7 @@ import {
   EventEditor,
   blankDraft,
   type Draft,
+  type SuspendedDraft,
   type JournalContext,
   Timeline,
 } from "./features/journal";
@@ -91,6 +92,8 @@ function Shell({
   const [studentTarget, setStudentTarget] = useState<Target | null>(null),
     [entry, setEntry] = useState<Entry | null>(null),
     [draft, setDraft] = useState<Draft | null>(null),
+    [suspended, setSuspended] = useState<Record<string, SuspendedDraft>>({}),
+    [resume, setResume] = useState<SuspendedDraft>(),
     [startInQuick, setStartInQuick] = useState(false),
     [editClass, setEditClass] = useState(""),
     [text, setText] = useState(""),
@@ -195,6 +198,7 @@ function Shell({
     if (!ctx?.editable) return;
     setEditClass(ctx.classroom.id);
     setStartInQuick(quick);
+    setResume(suspended[ctx.classBase]);
     setDraft(
       blankDraft(
         date ?? (view === "calendar" ? currentDay : today),
@@ -206,6 +210,7 @@ function Shell({
     setEntry(null);
     setEditClass(entry.classId);
     setStartInQuick(false);
+    setResume(undefined);
     setDraft(cloneDraft(entry, copy));
   }
   useEffect(() => {
@@ -665,16 +670,33 @@ function Shell({
           ctx={detail}
           initial={draft}
           startInQuick={startInQuick}
+          resume={resume}
           recent={recent}
-          onClose={() => setDraft(null)}
-          onRecent={(item) =>
+          onClose={() => {
+            if (resume) {
+              setSuspended(({ [detail.classBase]: _closed, ...remaining }) => remaining);
+            }
+            setResume(undefined);
+            setDraft(null);
+          }}
+          onSuspend={draft.id ? undefined : (value) => {
+            setSuspended((current) => ({ ...current, [detail.classBase]: value }));
+            setResume(undefined);
+            setDraft(null);
+            notify("草稿已保留，再次录入可继续编辑");
+          }}
+          onRecent={(item) => {
+            if (resume) {
+              setSuspended(({ [detail.classBase]: _saved, ...remaining }) => remaining);
+              setResume(undefined);
+            }
             setRecent((old) => ({
               studentIds: [
                 ...new Set([...item.studentIds, ...old.studentIds]),
               ].slice(0, 8),
               tagIds: [...new Set([...item.tagIds, ...old.tagIds])].slice(0, 8),
-            }))
-          }
+            }));
+          }}
         />
       )}
       {logoutConfirm && (

@@ -21,6 +21,7 @@ import {
   Users,
 } from "lucide-react";
 import { api, auth, refresh, type Profile } from "../api";
+import { backupFileLimit, backupJsonLimit } from "../../shared/backup";
 import {
   type Classroom,
   type Group,
@@ -333,6 +334,26 @@ function PreferenceSettings({
           </button>
         </form>
       </section>
+      {!profile.emailVerified && (
+        <section className="setting-section">
+          <h2>核验邮箱</h2>
+          <p className="muted">请联系平台管理员，将核验码发到 {profile.email}。</p>
+          <form className="form-stack inline-form" onSubmit={(e) => {
+            const values = submitValues(e);
+            void run(async () => {
+              await api("/profile/verify-email", "POST", { code: values.get("code") });
+              await refresh();
+              notify("邮箱已核验");
+            });
+          }}>
+            <label>
+              邮箱核验码
+              <input name="code" required maxLength={32} autoComplete="one-time-code" />
+            </label>
+            <button className="button" disabled={busy}>核验邮箱</button>
+          </form>
+        </section>
+      )}
       <section className="setting-section">
         <div className="section-head">
           <h2>
@@ -1033,7 +1054,7 @@ function Backups({
               const { download } = await import("./sheets");
               download(
                 workspace.name + "-班级日志备份.json",
-                new Blob([JSON.stringify(result, null, 2)], {
+                new Blob([JSON.stringify(result)], {
                   type: "application/json",
                 }),
               );
@@ -1053,15 +1074,17 @@ function Backups({
           <input
             type="file"
             accept=".json,application/json"
+            disabled={busy}
             onChange={(e) => {
               const file = e.target.files?.[0];
+              e.target.value = "";
               if (!file) return;
               setPreview(null);
               setBackup(null);
               setConfirm(false);
               void run(async () => {
-                if (file.size > 3_800_000) {
-                  setError("备份超过单次恢复容量");
+                if (file.size > backupFileLimit) {
+                  setError("备份文件超过 20 MB");
                   return;
                 }
                 let parsed: unknown;
@@ -1069,6 +1092,10 @@ function Backups({
                   parsed = JSON.parse(await file.text());
                 } catch {
                   setError("备份文件格式无效");
+                  return;
+                }
+                if (new Blob([JSON.stringify(parsed)]).size > backupJsonLimit) {
+                  setError("备份超过 8 MB 恢复容量");
                   return;
                 }
                 const result = await api<NonNullable<typeof preview>>(
@@ -1130,6 +1157,7 @@ type AdminData = {
     id: string;
     name: string;
     email: string;
+    emailVerified: number;
     role: "admin" | "teacher";
     status: "active" | "pending" | "disabled";
   }[];
@@ -1151,6 +1179,7 @@ type AdminData = {
 };
 const auditLabels: Record<string, string> = {
   "account.create": "开通账号",
+  "account.email_verification": "签发邮箱核验码",
   "account.disabled": "停用账号",
   "account.active": "恢复账号",
   "invitation.create": "新建邀请",
@@ -1175,6 +1204,7 @@ export function Platform({
     queryFn: () => api<AdminData>("/platform"),
   });
   const [create, setCreate] = useState(false),
+    [emailProof, setEmailProof] = useState<{ code: string; email: string; expiresAt: number } | null>(null),
     [generated, setGenerated] = useState<{
       url: string;
       code: string | null;
@@ -1250,7 +1280,7 @@ export function Platform({
                 <div>
                   <strong>{user.name}</strong>
                   <small>
-                    {user.email} ·{" "}
+                    {user.email} · {user.emailVerified ? "邮箱已核验" : "邮箱未核验"} ·{" "}
                     {user.role === "admin" ? "平台管理员" : "教师"} ·{" "}
                     {
                       { active: "启用", pending: "待开通", disabled: "停用" }[
@@ -1259,6 +1289,13 @@ export function Platform({
                     }
                   </small>
                 </div>
+                {user.status === "active" && !user.emailVerified && (
+                  <button className="button" disabled={!profile.fresh || busy} onClick={() => void run(async () => {
+                    setEmailProof(await api<typeof emailProof>("/platform/users/" + user.id + "/email-verification", "POST"));
+                  })}>
+                    生成核验码
+                  </button>
+                )}
                 {user.status !== "pending" && user.id !== profile.id && (
                   <button
                     className="button"
@@ -1332,6 +1369,19 @@ export function Platform({
             ))}
           </section>
         </>
+      )}
+      {emailProof && (
+        <Modal title="邮箱核验码" onClose={() => setEmailProof(null)}>
+          <div className="form-stack">
+            <p>请将核验码发到 {emailProof.email}。{when(emailProof.expiresAt)} 到期。</p>
+            <label>邮箱核验码<input readOnly value={emailProof.code} /></label>
+            <button className="button" onClick={() => void run(async () => {
+              await navigator.clipboard.writeText(emailProof.code);
+              notify("核验码已复制");
+            })}>复制核验码</button>
+            <ErrorLine error={error} />
+          </div>
+        </Modal>
       )}
       {create && (
         <Modal

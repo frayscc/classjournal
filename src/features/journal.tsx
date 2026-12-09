@@ -102,6 +102,7 @@ export type JournalContext = {
 };
 export type Draft = {
   id?: string;
+  expectedAt?: number;
   date: string;
   time: string;
   period: string;
@@ -124,6 +125,7 @@ export const blankDraft = (date: string, studentId?: string): Draft => ({
 export function cloneDraft(entry: Entry, copy = false): Draft {
   return {
     id: copy ? undefined : entry.id,
+    expectedAt: copy ? undefined : entry.updatedAt,
     date: entry.date,
     time: entry.time ?? "",
     period: entry.period,
@@ -134,6 +136,7 @@ export function cloneDraft(entry: Entry, copy = false): Draft {
     tagIds: entry.tagIds,
   };
 }
+export type SuspendedDraft = { draft: Draft; quickText: string; quick: boolean };
 const toggle = (items: string[], id: string) =>
   items.includes(id) ? items.filter((item) => item !== id) : [...items, id];
 
@@ -304,6 +307,8 @@ export function EventEditor({
   onRecent,
   onClose,
   startInQuick = false,
+  resume,
+  onSuspend,
 }: {
   ctx: JournalContext;
   initial: Draft;
@@ -311,14 +316,18 @@ export function EventEditor({
   recent: { studentIds: string[]; tagIds: string[] };
   onRecent: (value: Draft) => void;
   onClose: () => void;
+  resume?: SuspendedDraft;
+  onSuspend?: (value: SuspendedDraft) => void;
 }) {
-  const [draft, setDraft] = useState(initial),
+  const [draft, setDraft] = useState(resume?.draft ?? initial),
+    [baseline, setBaseline] = useState(initial),
+    [confirmClose, setConfirmClose] = useState(false),
     [mode, setMode] = useState<"form" | "quick">(
-      startInQuick ? "quick" : "form",
+      (resume?.quick ?? startInQuick) ? "quick" : "form",
     ),
     [showStudents, setShowStudents] = useState(false),
     [quickText, setQuickText] = useState(() =>
-      startInQuick ? quickEntryText(initial, ctx) : "",
+      resume?.quickText ?? (startInQuick ? quickEntryText(initial, ctx) : ""),
     ),
     [studentQ, setStudentQ] = useState(""),
     [tagQ, setTagQ] = useState(""),
@@ -373,6 +382,13 @@ export function EventEditor({
     setMode(next);
   }
   const quickPreview = mode === "quick" ? resolveQuick().values : null;
+  function requestClose() {
+    if (busy) return;
+    const values = mode === "quick" ? resolveQuick() : { errors: [], values: draft };
+    if (values.errors.length || JSON.stringify(values.values) !== JSON.stringify(baseline))
+      setConfirmClose(true);
+    else onClose();
+  }
   const tags = ctx.tags.filter(
     (row) =>
       (!row.disabled || draft.tagIds.includes(row.id)) &&
@@ -407,13 +423,15 @@ export function EventEditor({
       await api(
         ctx.classBase + "/events" + (draft.id ? "/" + draft.id : ""),
         draft.id ? "PUT" : "POST",
-        parsed.data,
+        draft.id ? { ...parsed.data, expectedAt: draft.expectedAt } : parsed.data,
       );
       onRecent(resolved.values);
       void refresh();
       ctx.notify("事件已保存");
       if (next || continuous) {
-        setDraft(blankDraft(resolved.values.date));
+        const nextDraft = blankDraft(resolved.values.date);
+        setDraft(nextDraft);
+        setBaseline(nextDraft);
         setQuickText("");
         setShowStudents(false);
         setStudentQ("");
@@ -423,7 +441,7 @@ export function EventEditor({
     });
   }
   return (
-    <Modal title={draft.id ? "编辑事件" : "新增事件"} onClose={onClose} wide>
+    <Modal title={draft.id ? "编辑事件" : "新增事件"} onClose={requestClose} wide>
       <form
         className="form-stack"
         onSubmit={(event) => {
@@ -742,7 +760,7 @@ export function EventEditor({
             </label>
           )}
           <div className="spacer" />
-          <button className="button" type="button" onClick={onClose}>
+          <button className="button" type="button" onClick={requestClose}>
             取消
           </button>
           {!draft.id && (
@@ -760,6 +778,20 @@ export function EventEditor({
           </button>
         </div>
       </form>
+      {confirmClose && (
+        <Modal title="保留未保存的修改？" onClose={() => setConfirmClose(false)}>
+          <div className="form-stack">
+            {onSuspend && <p>可在当前登录会话里继续这份草稿。退出或刷新后，草稿会清除。</p>}
+            <div className="toolbar-actions">
+              <button className="button" onClick={() => setConfirmClose(false)}>继续编辑</button>
+              <button className="button danger" onClick={onClose}>放弃修改</button>
+              {onSuspend && (
+                <button className="button primary" onClick={() => onSuspend({ draft, quickText, quick: mode === "quick" })}>保留草稿</button>
+              )}
+            </div>
+          </div>
+        </Modal>
+      )}
     </Modal>
   );
 }
@@ -979,7 +1011,7 @@ export function Timeline({
     [bulk, setBulk] = useState(false),
     [selected, setSelected] = useState<string[]>([]),
     [bulkTag, setBulkTag] = useState(""),
-    [confirm, setConfirm] = useState(false);
+    [deleting, setDeleting] = useState<string[] | null>(null);
   const data = useEntries(ctx.classBase + "/events", filters);
   const { error, busy, run } = useFormAction();
   const start = month.slice(0, 7) + "-01",
@@ -1004,16 +1036,16 @@ export function Timeline({
     setFilters((old) => ({ ...old, from: start, to: end }));
     setAdvanced(true);
   };
-  async function batchEdit(action: "delete" | "tag") {
+  async function batchEdit(action: "delete" | "tag", ids: string[]) {
     await run(async () => {
       await api(ctx.classBase + "/events/bulk", "POST", {
-        ids: selected,
+        ids,
         action,
         tag: action === "tag" ? bulkTag : undefined,
       });
       setSelected([]);
       setBulk(false);
-      setConfirm(false);
+      setDeleting(null);
       void refresh();
       ctx.notify(action === "tag" ? "标签已添加" : "事件已删除");
     });
@@ -1097,7 +1129,7 @@ export function Timeline({
                 onClick={() => {
                   setBulk(!bulk);
                   setSelected([]);
-                  setConfirm(false);
+                  setDeleting(null);
                 }}
               >
                 {bulk ? "完成" : "批量"}
@@ -1133,19 +1165,36 @@ export function Timeline({
             <button
               className="button"
               disabled={!selected.length || !bulkTag || busy}
-              onClick={() => void batchEdit("tag")}
+              onClick={() => void batchEdit("tag", selected)}
             >
               添加标签
             </button>
             <button
               className="button danger"
               disabled={!selected.length || busy}
-              onClick={() =>
-                confirm ? void batchEdit("delete") : setConfirm(true)
-              }
+              onClick={() => setDeleting([...selected])}
             >
-              {confirm ? "确认永久删除" : "删除"}
+              删除
             </button>
+            {deleting && (
+              <Modal
+                title={`永久删除 ${deleting.length} 条事件？`}
+                onClose={() => { if (!busy) setDeleting(null); }}
+              >
+                <div className="form-stack">
+                  <p>这些事件及其跟进记录将永久删除。</p>
+                  <ErrorLine error={error} />
+                  <div className="toolbar-actions">
+                    <button className="button" disabled={busy} onClick={() => setDeleting(null)}>
+                      返回检查
+                    </button>
+                    <button className="button danger" disabled={busy} onClick={() => void batchEdit("delete", deleting)}>
+                      确认永久删除
+                    </button>
+                  </div>
+                </div>
+              </Modal>
+            )}
           </div>
         )}
         <ErrorLine error={data.error ?? error} />

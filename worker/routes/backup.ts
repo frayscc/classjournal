@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { z } from "zod";
+import { backupJsonLimit } from "../../shared/backup";
 import {
   classroom,
   color,
@@ -122,7 +123,7 @@ function inspect(payload: Backup) {
     }
   }
   const enrollments = new Set(
-    payload.class_enrollments.map((row) => row.classId + row.studentId),
+    payload.class_enrollments.map((row) => JSON.stringify([row.classId, row.studentId])),
   );
   const eventClasses = new Map(
     payload.events.map((row) => [row.id, row.classId]),
@@ -130,7 +131,7 @@ function inspect(payload: Backup) {
   if (
     payload.event_students.some(
       (row) =>
-        !enrollments.has(row.classId + row.studentId) ||
+        !enrollments.has(JSON.stringify([row.classId, row.studentId])) ||
         eventClasses.get(row.eventId) !== row.classId,
     )
   )
@@ -145,11 +146,11 @@ function inspect(payload: Backup) {
   unique(payload.class_enrollments, (row) =>
     JSON.stringify([row.classId, row.number]),
   );
-  unique(payload.class_enrollments, (row) => row.classId + row.studentId);
+  unique(payload.class_enrollments, (row) => JSON.stringify([row.classId, row.studentId]));
   unique(payload.tag_groups, (row) => row.name);
   unique(payload.tags, (row) => row.name);
-  unique(payload.event_students, (row) => row.eventId + row.studentId);
-  unique(payload.event_tags, (row) => row.eventId + row.tagId);
+  unique(payload.event_students, (row) => JSON.stringify([row.eventId, row.studentId]));
+  unique(payload.event_tags, (row) => JSON.stringify([row.eventId, row.tagId]));
   return { counts };
 }
 export const exportRoutes = new Hono<App>();
@@ -175,13 +176,19 @@ exportRoutes.get("/", async (c) => {
       ),
     ),
   ]);
-  return c.json({
+  const payload = {
     version: 1,
     workspace: results[0].results[0],
     ...Object.fromEntries(
       tables.map((table, i) => [table, results[i + 1].results]),
     ),
-  });
+  };
+  if (!backup.safeParse(payload).success)
+    fail(413, "当前工作空间超过 JSON 备份的可恢复范围");
+  const json = JSON.stringify(payload);
+  if (new TextEncoder().encode(json).byteLength > backupJsonLimit)
+    fail(413, "当前工作空间超过 8 MB 备份容量");
+  return c.body(json, 200, { "Content-Type": "application/json; charset=utf-8" });
 });
 export const restore = new Hono<App>();
 restore.post("/", async (c) => {
@@ -238,7 +245,7 @@ restore.post("/", async (c) => {
         : table === "event_followups"
           ? ["createdBy"]
           : [];
-    const rows = payload[table].map((row) =>
+    const writeRow = (row: Backup[Table][number]) =>
       Object.fromEntries(
         Object.entries(row).map(([column, value]) => {
           const reference = column === "id" ? table : primaryReferences[column];
@@ -249,10 +256,10 @@ restore.post("/", async (c) => {
               : value,
           ];
         }),
-      ),
-    );
-    let group: typeof rows = [];
+      );
+    let group: string[] = [];
     let size = 2;
+    const encoder = new TextEncoder();
     const write = () => {
       if (!group.length) return;
       queries.push([
@@ -260,20 +267,20 @@ restore.post("/", async (c) => {
         SELECT ?,${[...fields.map((key) => "json_extract(value,'$." + key + "')"), ...extra.map(() => "?")].join(",")} FROM json_each(?)`,
         workspace,
         ...extra.map(() => user),
-        JSON.stringify(group),
+        "[" + group.join(",") + "]",
       ]);
       group = [];
       size = 2;
     };
-    for (const row of rows) {
-      const next = new TextEncoder().encode(JSON.stringify(row)).length + 1;
-      if (size + next > 90_000) write();
-      group.push(row);
+    for (const row of payload[table]) {
+      const json = JSON.stringify(writeRow(row));
+      const next = encoder.encode(json).byteLength + 1;
+      if (size + next > 750_000) write();
+      group.push(json);
       size += next;
     }
     write();
   }
-  if (queries.length > 45) fail(413, "备份超出单次恢复容量，请联系维护人员");
   await batch(db, [...queries, audit(user, "workspace.restore", workspace)]);
   return c.json({ id: workspace, name: targetName }, 201);
 });

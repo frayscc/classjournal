@@ -86,6 +86,7 @@ onboarding.post("/start", async (c) => {
 });
 
 export const profile = new Hono<App>();
+const emailProof = (user: string) => "manual-email:" + user;
 profile.get("/", async (c) => {
   const current = actor(c);
   const preferences = await first<{ theme: string }>(
@@ -97,11 +98,35 @@ profile.get("/", async (c) => {
     id: current.id,
     name: current.name,
     email: current.email,
+    emailVerified: !!(await first(
+      c.env.DB,
+      "SELECT 1 FROM user WHERE id=? AND email_verified=1",
+      current.id,
+    )),
     role: current.role,
     theme: preferences?.theme ?? "system",
     fresh: !!current.passkeyAt && Date.now() - current.passkeyAt < 5 * 60_000,
     sessionId: current.sessionId,
   });
+});
+profile.post("/verify-email", async (c) => {
+  const { code } = await body(c, z.object({
+    code: z.string().trim().regex(/^[a-f0-9]{32}$/i),
+  }));
+  const user = actor(c);
+  const identifier = emailProof(user.id);
+  const db = c.env.DB;
+  const now = Date.now();
+  const [verified] = await batch(db, [
+    [
+      `UPDATE user SET email_verified=1,updated_at=? WHERE id=? AND email=? AND email_verified=0
+      AND EXISTS (SELECT 1 FROM verification WHERE identifier=? AND value=? AND expires_at>?)`,
+      now, user.id, user.email, identifier, await digest(code.toLowerCase() + ":" + user.email), now,
+    ],
+    ["DELETE FROM verification WHERE identifier=? AND changes()>0", identifier],
+  ]);
+  if (!verified.meta.changes) fail(400, "核验码无效或已过期，请联系管理员");
+  return c.json({ ok: true });
 });
 profile.patch("/", async (c) => {
   const input = await body(
@@ -175,7 +200,7 @@ platform.get("/", async (c) => {
   const db = c.env.DB;
   const [users, invites, audits, counts] = await db.batch([
     db.prepare(
-      "SELECT u.id,u.name,u.email,p.role,p.status,u.created_at AS createdAt FROM platform_users p JOIN user u ON u.id=p.user_id ORDER BY u.created_at DESC LIMIT 200",
+      "SELECT u.id,u.name,u.email,u.email_verified AS emailVerified,p.role,p.status,u.created_at AS createdAt FROM platform_users p JOIN user u ON u.id=p.user_id ORDER BY u.created_at DESC LIMIT 200",
     ),
     db.prepare(
       "SELECT id,email,role,created_at AS createdAt,expires_at AS expiresAt,used_at AS usedAt,revoked_at AS revokedAt FROM invitations ORDER BY created_at DESC LIMIT 200",
@@ -193,6 +218,26 @@ platform.get("/", async (c) => {
     audits: audits.results,
     counts: counts.results[0],
   });
+});
+platform.post("/users/:id/email-verification", async (c) => {
+  const id = param(c, "id");
+  const db = c.env.DB;
+  const target = await first<{ email: string }>(db,
+    `SELECT u.email FROM user u JOIN platform_users p ON p.user_id=u.id
+    WHERE u.id=? AND u.email_verified=0 AND p.status='active'`, id,
+  );
+  if (!target) fail(409, "仅启用且尚未核验邮箱的账号可补验");
+  const code = randomToken().slice(0, 32);
+  const identifier = emailProof(id);
+  const now = Date.now();
+  const expiresAt = now + 60 * 60_000;
+  await batch(db, [
+    ["DELETE FROM verification WHERE identifier=?", identifier],
+    ["INSERT INTO verification VALUES (?,?,?,?,?,?)",
+      uid(), identifier, await digest(code + ":" + target.email), expiresAt, now, now],
+    audit(actor(c).id, "account.email_verification", id),
+  ]);
+  return c.json({ code, email: target.email, expiresAt });
 });
 platform.post("/invitations", async (c) => {
   const input = await body(

@@ -50,6 +50,7 @@ export type Profile = {
   id: string;
   name: string;
   email: string;
+  emailVerified: boolean;
   role: "admin" | "teacher";
   theme: "system" | "light" | "dark";
   fresh: boolean;
