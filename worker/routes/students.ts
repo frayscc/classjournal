@@ -62,7 +62,7 @@ students.post("/", async (c) => {
     fail(409, "名单包含重复学号");
   await batch(c.env.DB, [
     [
-      `INSERT INTO students SELECT json_extract(value,'$.id'),?,json_extract(value,'$.name'),json_extract(value,'$.pinyin'),
+      `INSERT INTO students (id,workspaceId,name,pinyin,initials,notes) SELECT json_extract(value,'$.id'),?,json_extract(value,'$.name'),json_extract(value,'$.pinyin'),
       json_extract(value,'$.initials'),json_extract(value,'$.notes') FROM json_each(?)`,
       workspace,
       payload,
