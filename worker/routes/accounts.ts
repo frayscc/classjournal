@@ -1,0 +1,264 @@
+import { Hono } from "hono";
+import { z } from "zod";
+import { name } from "../../shared/model";
+import { actor, admin, body, param, type App } from "../context";
+import { digest, randomToken } from "../auth";
+import {
+  all,
+  audit,
+  batch,
+  discardExpiredEnrollments,
+  fail,
+  first,
+  statement,
+  uid,
+} from "../db/access";
+
+export const onboarding = new Hono<App>();
+const invitationToken = z.string().regex(/^[a-f0-9]{64}$/);
+async function invitation(db: D1Database, value: string) {
+  const result = await first<{
+    id: string;
+    email: string | null;
+    codeHash: string | null;
+    recovery: string | null;
+  }>(
+    db,
+    `SELECT id,email,code_hash AS codeHash,recovery_user AS recovery FROM invitations WHERE token_hash=?
+      AND expires_at>? AND used_at IS NULL AND revoked_at IS NULL`,
+    await digest(value),
+    Date.now(),
+  );
+  if (!result) fail(404, "邀请链接已过期、撤销或使用");
+  return result;
+}
+onboarding.post("/check", async (c) => {
+  const { token } = await body(c, z.object({ token: invitationToken }));
+  const invite = await invitation(c.env.DB, token);
+  return c.json({ bound: !!invite.email, recovery: !!invite.recovery });
+});
+onboarding.post("/start", async (c) => {
+  const input = await body(
+    c,
+    z.object({
+      token: invitationToken,
+      name,
+      email: z
+        .email()
+        .max(254)
+        .transform((value) => value.toLowerCase()),
+      code: z.string().max(64).default(""),
+    }),
+  );
+  const db = c.env.DB;
+  const invite = await invitation(db, input.token);
+  if (
+    invite.email &&
+    (invite.email !== input.email ||
+      (await digest(input.code.trim())) !== invite.codeHash)
+  )
+    fail(403, "邮箱或核验码有误");
+  const existingAccount = () =>
+    first<{ id: string; status: string }>(
+      db,
+      `SELECT u.id,p.status FROM user u
+    JOIN platform_users p ON p.user_id=u.id WHERE u.email=?`,
+      input.email,
+    );
+  let existing = await existingAccount();
+  if (existing?.status === "pending" && existing.id !== invite.id) {
+    await batch(db, discardExpiredEnrollments(input.email));
+    existing = await existingAccount();
+  }
+  if (existing && existing.id !== (invite.recovery ?? invite.id))
+    fail(409, "此邮箱已有账号，请登录");
+  const proof = randomToken();
+  await statement(
+    db,
+    "INSERT INTO enrollment_attempts VALUES (?,?,?,?,?)",
+    await digest(proof),
+    invite.id,
+    input.name,
+    input.email,
+    Date.now() + 10 * 60_000,
+  ).run();
+  return c.json({ proof });
+});
+
+export const profile = new Hono<App>();
+profile.get("/", async (c) => {
+  const current = actor(c);
+  const preferences = await first<{ theme: string }>(
+    c.env.DB,
+    "SELECT theme FROM user_preferences WHERE user_id=?",
+    current.id,
+  );
+  return c.json({
+    id: current.id,
+    name: current.name,
+    email: current.email,
+    role: current.role,
+    theme: preferences?.theme ?? "system",
+    fresh: !!current.passkeyAt && Date.now() - current.passkeyAt < 5 * 60_000,
+    sessionId: current.sessionId,
+  });
+});
+profile.patch("/", async (c) => {
+  const input = await body(
+    c,
+    z.object({ name, theme: z.enum(["system", "light", "dark"]) }),
+  );
+  await batch(c.env.DB, [
+    [
+      "UPDATE user SET name=?,updated_at=? WHERE id=?",
+      input.name,
+      Date.now(),
+      actor(c).id,
+    ],
+    [
+      "INSERT INTO user_preferences VALUES (?,?) ON CONFLICT(user_id) DO UPDATE SET theme=excluded.theme",
+      actor(c).id,
+      input.theme,
+    ],
+  ]);
+  return c.json({ ok: true });
+});
+profile.get("/sessions", async (c) =>
+  c.json(
+    await all(
+      c.env.DB,
+      `SELECT id,created_at AS createdAt,expires_at AS expiresAt,user_agent AS device
+  FROM session WHERE user_id=? AND expires_at>? ORDER BY created_at DESC`,
+      actor(c).id,
+      Date.now(),
+    ),
+  ),
+);
+profile.delete("/sessions/:id", async (c) => {
+  const sessionId = c.req.param("id");
+  await statement(
+    c.env.DB,
+    "DELETE FROM session WHERE id=? AND user_id=?",
+    sessionId,
+    actor(c).id,
+  ).run();
+  return c.json({ ok: true });
+});
+profile.get("/passkeys", async (c) =>
+  c.json(
+    await all(
+      c.env.DB,
+      "SELECT id,name,created_at AS createdAt FROM passkey WHERE user_id=? ORDER BY created_at DESC",
+      actor(c).id,
+    ),
+  ),
+);
+profile.delete("/passkeys/:id", async (c) => {
+  const result = await statement(
+    c.env.DB,
+    `DELETE FROM passkey WHERE id=? AND user_id=?
+    AND (SELECT count(*) FROM passkey WHERE user_id=?)>1`,
+    c.req.param("id"),
+    actor(c).id,
+    actor(c).id,
+  ).run();
+  if (!result.meta.changes) fail(409, "请至少保留一把通行密钥");
+  return c.json({ ok: true });
+});
+
+export const platform = new Hono<App>();
+platform.use("*", async (c, next) => {
+  admin(c, c.req.method !== "GET");
+  await next();
+});
+platform.get("/", async (c) => {
+  const db = c.env.DB;
+  const [users, invites, audits, counts] = await db.batch([
+    db.prepare(
+      "SELECT u.id,u.name,u.email,p.role,p.status,u.created_at AS createdAt FROM platform_users p JOIN user u ON u.id=p.user_id ORDER BY u.created_at DESC LIMIT 200",
+    ),
+    db.prepare(
+      "SELECT id,email,role,created_at AS createdAt,expires_at AS expiresAt,used_at AS usedAt,revoked_at AS revokedAt FROM invitations ORDER BY created_at DESC LIMIT 200",
+    ),
+    db.prepare(
+      "SELECT action,actor_id AS actorId,target_id AS targetId,created_at AS createdAt FROM audit_logs ORDER BY created_at DESC LIMIT 100",
+    ),
+    db.prepare(
+      "SELECT (SELECT count(*) FROM platform_users WHERE status='active') AS activeUsers,(SELECT count(*) FROM workspaces) AS workspaces,(SELECT count(*) FROM classes) AS classes",
+    ),
+  ]);
+  return c.json({
+    users: users.results,
+    invites: invites.results,
+    audits: audits.results,
+    counts: counts.results[0],
+  });
+});
+platform.post("/invitations", async (c) => {
+  const input = await body(
+    c,
+    z.object({
+      email: z
+        .email()
+        .max(254)
+        .transform((value) => value.toLowerCase())
+        .nullable(),
+      role: z.enum(["teacher", "admin"]),
+      hours: z.number().int().min(1).max(720),
+    }),
+  );
+  const value = randomToken();
+  const code = input.email ? randomToken().slice(0, 32) : null;
+  const id = uid();
+  const now = Date.now();
+  await batch(c.env.DB, [
+    [
+      "INSERT INTO invitations(id,token_hash,email,code_hash,role,created_at,expires_at,created_by) VALUES (?,?,?,?,?,?,?,?)",
+      id,
+      await digest(value),
+      input.email,
+      code && (await digest(code)),
+      input.role,
+      now,
+      now + input.hours * 3600_000,
+      actor(c).id,
+    ],
+    audit(actor(c).id, "invitation.create", id),
+  ]);
+  return c.json({
+    url: new URL("/invite/#" + value, c.env.BETTER_AUTH_URL).href,
+    code,
+  });
+});
+platform.delete("/invitations/:id", async (c) => {
+  const id = param(c, "id");
+  await batch(c.env.DB, [
+    [
+      "UPDATE invitations SET revoked_at=? WHERE id=? AND used_at IS NULL",
+      Date.now(),
+      id,
+    ],
+    audit(actor(c).id, "invitation.revoke", id),
+  ]);
+  return c.json({ ok: true });
+});
+platform.patch("/users/:id", async (c) => {
+  const id = param(c, "id");
+  const input = await body(
+    c,
+    z.object({ status: z.enum(["active", "disabled"]) }),
+  );
+  if (id === actor(c).id) fail(400, "无法停用自己的账号");
+  await batch(c.env.DB, [
+    [
+      "UPDATE platform_users SET status=? WHERE user_id=? AND status<>'pending'",
+      input.status,
+      id,
+    ],
+    ...(input.status === "disabled"
+      ? [["DELETE FROM session WHERE user_id=?", id] as [string, string]]
+      : []),
+    audit(actor(c).id, "account." + input.status, id),
+  ]);
+  return c.json({ ok: true });
+});

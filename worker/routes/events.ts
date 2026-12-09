@@ -1,0 +1,414 @@
+import { Hono } from "hono";
+import { z } from "zod";
+import {
+  date,
+  eventInput,
+  id,
+  status,
+  type Entry,
+  type Followup,
+} from "../../shared/model";
+import {
+  actor,
+  body,
+  classroomScope,
+  editable,
+  param,
+  parse,
+  scope,
+  type App,
+  type C,
+} from "../context";
+import {
+  all,
+  audit,
+  batch,
+  fail,
+  first,
+  statement,
+  uid,
+  type Statement,
+} from "../db/access";
+
+const filters = z.object({
+  from: date.optional(),
+  to: date.optional(),
+  student: id.optional(),
+  tag: id.optional(),
+  status: status.optional(),
+  q: z.string().trim().max(100).default(""),
+  praise: z.enum(["1"]).optional(),
+  pending: z.enum(["1"]).optional(),
+  page: z.coerce.number().int().min(0).max(250000).default(0),
+  pageSize: z.coerce.number().int().min(1).max(120).default(30),
+});
+const tagCondition = `EXISTS (SELECT 1 FROM event_tags et JOIN tags t ON t.id=et.tagId AND t.workspaceId=et.workspaceId WHERE et.eventId=e.id AND t.praise=1)`;
+type EventRow = Omit<Entry, "studentIds" | "tagIds" | "students" | "tags"> & {
+  students: string;
+  tags: string;
+};
+const entryFields = `e.id,e.classId,e.date,e.time,e.period,e.title,e.body,e.status,e.createdAt,e.updatedAt,
+  (SELECT json_group_array(json_object('id',s.id,'name',s.name)) FROM event_students es
+    JOIN students s ON es.studentId=s.id WHERE es.eventId=e.id) AS students,
+  (SELECT json_group_array(json_object('id',t.id,'name',t.name,'color',t.color,'groupId',t.groupId,'position',t.position,'pinned',t.pinned,'disabled',t.disabled,'praise',t.praise))
+    FROM event_tags et JOIN tags t ON et.tagId=t.id WHERE et.eventId=e.id) AS tags`;
+function hydrate(row: EventRow): Entry {
+  const students: Entry["students"] = JSON.parse(row.students);
+  const tags: Entry["tags"] = JSON.parse(row.tags);
+  return {
+    ...row,
+    students,
+    tags,
+    studentIds: students.map((item) => item.id),
+    tagIds: tags.map((item) => item.id),
+  };
+}
+function where(c: C, classId?: string) {
+  const f = parse(filters, c.req.query());
+  const { workspace, role } = scope(c);
+  const matches = ["e.workspaceId=?"];
+  const values: (string | number)[] = [workspace];
+  if (classId) {
+    matches.push("e.classId=?");
+    values.push(classId);
+  }
+  if (role !== "owner") {
+    matches.push(
+      "EXISTS(SELECT 1 FROM class_members cm WHERE cm.workspaceId=e.workspaceId AND cm.classId=e.classId AND cm.userId=?)",
+    );
+    values.push(actor(c).id);
+  }
+  if (f.from) {
+    matches.push("e.date>=?");
+    values.push(f.from);
+  }
+  if (f.to) {
+    matches.push("e.date<=?");
+    values.push(f.to);
+  }
+  if (f.status) {
+    matches.push("e.status=?");
+    values.push(f.status);
+  }
+  if (f.pending) matches.push("e.status IN ('todo','doing')");
+  if (f.praise) matches.push(tagCondition);
+  if (f.student) {
+    matches.push(
+      "EXISTS(SELECT 1 FROM event_students s WHERE s.eventId=e.id AND s.studentId=?)",
+    );
+    values.push(f.student);
+  }
+  if (f.tag) {
+    matches.push(
+      "EXISTS(SELECT 1 FROM event_tags t WHERE t.eventId=e.id AND t.tagId=?)",
+    );
+    values.push(f.tag);
+  }
+  if (f.q) {
+    matches.push(`(instr(lower(e.title),?)>0 OR instr(lower(e.body),?)>0
+      OR EXISTS(SELECT 1 FROM event_followups f WHERE f.eventId=e.id AND instr(lower(f.body),?)>0)
+      OR EXISTS(SELECT 1 FROM event_tags et JOIN tags t ON t.id=et.tagId WHERE et.eventId=e.id AND instr(lower(t.name),?)>0)
+      OR EXISTS(SELECT 1 FROM event_students es JOIN students s ON s.id=es.studentId
+        JOIN class_enrollments ce ON ce.studentId=es.studentId AND ce.classId=es.classId
+        WHERE es.eventId=e.id AND (instr(lower(s.name),?)>0 OR instr(s.pinyin,?)>0 OR instr(s.initials,?)>0 OR instr(lower(ce.number),?)>0)))`);
+    const q = f.q.toLowerCase();
+    values.push(q, q, q, q, q, q, q, q);
+  }
+  return {
+    clause: matches.join(" AND "),
+    values,
+    page: f.page,
+    pageSize: f.pageSize,
+  };
+}
+async function list(c: C, classId?: string) {
+  const { clause, values, page, pageSize } = where(c, classId);
+  const rows = await all<EventRow>(
+    c.env.DB,
+    `SELECT ${entryFields} FROM events e WHERE ${clause}
+    ORDER BY e.date DESC,e.time DESC,e.id DESC LIMIT ? OFFSET ?`,
+    ...values,
+    pageSize + 1,
+    page * pageSize,
+  );
+  return c.json({
+    entries: rows.slice(0, pageSize).map(hydrate),
+    more: rows.length > pageSize,
+  });
+}
+async function statistics(c: C, classId?: string) {
+  const { clause, values } = where(c, classId);
+  const base = `WITH filtered AS (SELECT e.id,e.date,e.status FROM events e WHERE ${clause})`;
+  const db = c.env.DB;
+  const [summary, tags, trend] = await db.batch([
+    statement(
+      db,
+      base +
+        ` SELECT count(*) AS total,COALESCE(sum(status IN ('todo','doing')),0) AS pending,
+      (SELECT count(DISTINCT es.studentId) FROM event_students es JOIN filtered f ON es.eventId=f.id) AS students,
+      (SELECT count(*) FROM event_students es JOIN filtered f ON es.eventId=f.id) AS links,
+      (SELECT count(*) FROM filtered e WHERE ${tagCondition}) AS praise FROM filtered`,
+      ...values,
+    ),
+    statement(
+      db,
+      base +
+        " SELECT t.id,t.name,t.color,count(*) AS count FROM filtered f JOIN event_tags et ON et.eventId=f.id JOIN tags t ON t.id=et.tagId GROUP BY t.id ORDER BY count DESC,t.name",
+      ...values,
+    ),
+    statement(
+      db,
+      base +
+        " SELECT date,count(*) AS count FROM filtered GROUP BY date ORDER BY date",
+      ...values,
+    ),
+  ]);
+  return c.json({
+    summary: summary.results[0],
+    tags: tags.results,
+    trend: trend.results,
+  });
+}
+function associationRows(
+  workspace: string,
+  classId: string,
+  event: string,
+  input: z.output<typeof eventInput>,
+): Statement[] {
+  return [
+    [
+      "INSERT OR IGNORE INTO event_students SELECT ?,?,?,value FROM json_each(?)",
+      workspace,
+      classId,
+      event,
+      JSON.stringify(input.studentIds),
+    ],
+    [
+      "INSERT OR IGNORE INTO event_tags SELECT ?,?,value FROM json_each(?)",
+      workspace,
+      event,
+      JSON.stringify(input.tagIds),
+    ],
+  ];
+}
+async function eventInClass(c: C, eventId: string) {
+  const result = await first<EventRow>(
+    c.env.DB,
+    `SELECT ${entryFields} FROM events e WHERE e.workspaceId=? AND e.classId=? AND e.id=?`,
+    scope(c).workspace,
+    classroomScope(c).id,
+    eventId,
+  );
+  if (!result) fail(404, "未找到事件");
+  return hydrate(result);
+}
+export const workspaceEvents = new Hono<App>();
+workspaceEvents.get("/", (c) => list(c));
+workspaceEvents.get("/stats", (c) => statistics(c));
+workspaceEvents.get("/search-students", async (c) => {
+  const { workspace, role } = scope(c);
+  const { q } = parse(filters, c.req.query());
+  if (!q) return c.json([]);
+  return c.json(
+    await all(
+      c.env.DB,
+      `SELECT s.id,s.name,ce.classId,ce.number,c.name AS className FROM students s
+    JOIN class_enrollments ce ON ce.studentId=s.id JOIN classes c ON c.id=ce.classId
+    WHERE s.workspaceId=? AND (?='owner' OR EXISTS(SELECT 1 FROM class_members cm WHERE cm.classId=ce.classId AND cm.userId=?))
+    AND (instr(lower(s.name),?)>0 OR instr(s.pinyin,?)>0 OR instr(s.initials,?)>0 OR instr(lower(ce.number),?)>0) ORDER BY s.name LIMIT 30`,
+      workspace,
+      role,
+      actor(c).id,
+      ...Array<string>(4).fill(q.toLowerCase()),
+    ),
+  );
+});
+export const events = new Hono<App>();
+events.get("/", (c) => list(c, classroomScope(c).id));
+events.get("/stats", (c) => statistics(c, classroomScope(c).id));
+events.post("/", async (c) => {
+  editable(c);
+  const input = await body(c, eventInput);
+  const workspace = scope(c).workspace;
+  const classId = classroomScope(c).id;
+  const eventId = uid();
+  const now = Date.now();
+  await batch(c.env.DB, [
+    [
+      "INSERT INTO events VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+      eventId,
+      workspace,
+      classId,
+      input.date,
+      input.time,
+      input.period,
+      input.title,
+      input.body,
+      input.status,
+      actor(c).id,
+      now,
+      actor(c).id,
+      now,
+    ],
+    ...associationRows(workspace, classId, eventId, input),
+  ]);
+  return c.json({ id: eventId }, 201);
+});
+events.post("/bulk", async (c) => {
+  editable(c);
+  const input = await body(
+    c,
+    z.object({
+      ids: z.array(id).min(1).max(200),
+      action: z.enum(["delete", "tag"]),
+      tag: id.optional(),
+    }),
+  );
+  const { workspace } = scope(c);
+  const classId = classroomScope(c).id;
+  const target = JSON.stringify(input.ids);
+  const limit =
+    "workspaceId=? AND classId=? AND id IN (SELECT value FROM json_each(?))";
+  const count = await first<{ total: number }>(
+    c.env.DB,
+    "SELECT count(*) AS total FROM events WHERE " + limit,
+    workspace,
+    classId,
+    target,
+  );
+  if (count?.total !== new Set(input.ids).size) fail(404, "所选事件已变化");
+  if (
+    input.action === "tag" &&
+    (!input.tag ||
+      !(await first(
+        c.env.DB,
+        "SELECT 1 FROM tags WHERE workspaceId=? AND id=? AND disabled=0",
+        workspace,
+        input.tag,
+      )))
+  )
+    fail(400, "请选择可用标签");
+  const queries: Statement[] =
+    input.action === "delete"
+      ? [["DELETE FROM events WHERE " + limit, workspace, classId, target]]
+      : [
+          [
+            "INSERT OR IGNORE INTO event_tags SELECT workspaceId,id,? FROM events WHERE " +
+              limit,
+            input.tag!,
+            workspace,
+            classId,
+            target,
+          ],
+          [
+            "UPDATE events SET updatedAt=?,updatedBy=? WHERE " + limit,
+            Date.now(),
+            actor(c).id,
+            workspace,
+            classId,
+            target,
+          ],
+        ];
+  await batch(c.env.DB, [
+    ...queries,
+    audit(actor(c).id, "event.bulk." + input.action, classId),
+  ]);
+  return c.json({ ok: true });
+});
+events.get("/:id", async (c) => {
+  const entry = await eventInClass(c, param(c, "id"));
+  const followups = await all<Followup>(
+    c.env.DB,
+    `SELECT f.id,f.body,f.status,f.occurredAt,COALESCE(u.name,'已删除账号') AS author
+    FROM event_followups f LEFT JOIN user u ON f.createdBy=u.id WHERE f.workspaceId=? AND f.eventId=? ORDER BY f.occurredAt,f.id`,
+    scope(c).workspace,
+    entry.id,
+  );
+  return c.json({ entry, followups });
+});
+events.put("/:id", async (c) => {
+  editable(c);
+  const eventId = param(c, "id");
+  await eventInClass(c, eventId);
+  const input = await body(c, eventInput);
+  const workspace = scope(c).workspace;
+  const classId = classroomScope(c).id;
+  await batch(c.env.DB, [
+    [
+      "UPDATE events SET date=?,time=?,period=?,title=?,body=?,status=?,updatedBy=?,updatedAt=? WHERE workspaceId=? AND classId=? AND id=?",
+      input.date,
+      input.time,
+      input.period,
+      input.title,
+      input.body,
+      input.status,
+      actor(c).id,
+      Date.now(),
+      workspace,
+      classId,
+      eventId,
+    ],
+    [
+      "DELETE FROM event_students WHERE workspaceId=? AND classId=? AND eventId=?",
+      workspace,
+      classId,
+      eventId,
+    ],
+    [
+      "DELETE FROM event_tags WHERE workspaceId=? AND eventId=?",
+      workspace,
+      eventId,
+    ],
+    ...associationRows(workspace, classId, eventId, input),
+  ]);
+  return c.json({ id: eventId });
+});
+events.delete("/:id", async (c) => {
+  editable(c);
+  const eventId = param(c, "id");
+  await batch(c.env.DB, [
+    [
+      "DELETE FROM events WHERE workspaceId=? AND classId=? AND id=?",
+      scope(c).workspace,
+      classroomScope(c).id,
+      eventId,
+    ],
+    audit(actor(c).id, "event.delete", eventId),
+  ]);
+  return c.json({ ok: true });
+});
+events.post("/:id/followups", async (c) => {
+  editable(c);
+  const entry = await eventInClass(c, param(c, "id"));
+  const input = await body(
+    c,
+    z.object({
+      body: z.string().trim().min(1).max(12000),
+      status,
+      occurredAt: z.number().int().min(0).max(8_640_000_000_000_000).optional(),
+    }),
+  );
+  const now = Date.now();
+  const workspace = scope(c).workspace;
+  await batch(c.env.DB, [
+    [
+      "INSERT INTO event_followups VALUES (?,?,?,?,?,?,?)",
+      uid(),
+      workspace,
+      entry.id,
+      input.body,
+      input.status,
+      input.occurredAt ?? now,
+      actor(c).id,
+    ],
+    [
+      "UPDATE events SET status=?,updatedAt=?,updatedBy=? WHERE workspaceId=? AND id=?",
+      input.status,
+      now,
+      actor(c).id,
+      workspace,
+      entry.id,
+    ],
+  ]);
+  return c.json({ ok: true }, 201);
+});

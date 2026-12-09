@@ -1,0 +1,62 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "classjournal",
+  "main": "worker/index.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": [
+    "nodejs_compat"
+  ],
+  "assets": {
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": [
+      "/api/*",
+      "/invite/*",
+      "/"
+    ]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "classjournal",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "db/migrations"
+    }
+  ],
+  "observability": {
+    "enabled": false
+  },
+  "triggers": {
+    "crons": [
+      "17 19 * * *"
+    ]
+  },
+  "env": {
+    "production": {
+      "name": "classjournal",
+      "workers_dev": false,
+      "preview_urls": false,
+      "observability": {
+        "enabled": false
+      },
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "classjournal",
+          "database_id": "52a2ccdd-6153-4020-9bc2-bef5d918590c",
+          "migrations_dir": "db/migrations"
+        }
+      ],
+      "routes": [
+        {
+          "pattern": "classjournal.smsteacher.cn",
+          "custom_domain": true
+        }
+      ],
+      "vars": {
+        "BETTER_AUTH_URL": "https://classjournal.smsteacher.cn",
+        "PASSKEY_RP_ID": "classjournal.smsteacher.cn"
+      }
+    }
+  }
+}

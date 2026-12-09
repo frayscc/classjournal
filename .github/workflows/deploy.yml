@@ -1,0 +1,66 @@
+name: 部署 Cloudflare Workers
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "worker/**"
+      - "shared/**"
+      - "db/**"
+      - "public/**"
+      - "index.html"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "wrangler.jsonc"
+      - "vite.config.ts"
+      - ".github/workflows/deploy.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: classjournal-production
+jobs:
+  production:
+    if: vars.CLOUDFLARE_D1_DATABASE_ID != ''
+    environment: production
+    runs-on: ubuntu-latest
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+      CLASSJOURNAL_D1_ID: ${{ vars.CLOUDFLARE_D1_DATABASE_ID }}
+      CLASSJOURNAL_ORIGIN: ${{ vars.CLASSJOURNAL_ORIGIN }}
+      CLASSJOURNAL_RP_ID: ${{ vars.CLASSJOURNAL_RP_ID }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: 设置生产绑定
+        run: |
+          node --input-type=module <<'JS'
+          import {readFileSync,writeFileSync} from "node:fs";
+          const {CLASSJOURNAL_D1_ID:id,CLASSJOURNAL_ORIGIN:origin,CLASSJOURNAL_RP_ID:rp}=process.env;
+          const url=new URL(origin);
+          if (!/^[a-f0-9-]{36}$/i.test(id)||url.origin!==origin||url.protocol!=="https:"||url.hostname!==rp) throw new Error("Invalid production bindings");
+          const config=JSON.parse(readFileSync("wrangler.jsonc","utf8"));
+          const workerSubdomain=rp.endsWith(".workers.dev");
+          config.env ??= {};
+          config.env.production={
+            ...config.env.production,
+            name:config.name,
+            d1_databases:config.d1_databases.map(binding=>({...binding,database_id:id})),
+            vars:{BETTER_AUTH_URL:origin,PASSKEY_RP_ID:rp},
+            workers_dev:workerSubdomain,
+            preview_urls:false,
+            routes:workerSubdomain?[]:[{pattern:rp,custom_domain:true}],
+          };
+          writeFileSync("wrangler.jsonc",JSON.stringify(config,null,2));
+          JS
+      - run: pnpm test
+      - run: pnpm exec playwright install --with-deps chromium
+      - run: pnpm test:e2e
+      - run: pnpm db:migrate:remote --env production
+      - run: pnpm deploy

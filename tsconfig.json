@@ -1,0 +1,10 @@
+{
+  "compilerOptions": {
+    "target": "ES2023", "lib": ["DOM", "DOM.Iterable", "ES2023"],
+    "module": "ESNext", "moduleResolution": "bundler", "jsx": "react-jsx",
+    "types": ["vite/client", "@cloudflare/workers-types", "node"],
+    "strict": true, "skipLibCheck": true, "noEmit": true,
+    "allowSyntheticDefaultImports": true
+  },
+  "include": ["src", "worker", "shared", "vite.config.ts", "tests"]
+}
