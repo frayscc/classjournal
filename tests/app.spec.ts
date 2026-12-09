@@ -278,17 +278,26 @@ test("虚拟通行密钥、邀请、租户隔离和班级日志闭环", async ({
   const templateDownload = page.waitForEvent("download");
   await page.getByRole("button", { name: "下载 CSV 模板" }).click();
   expect((await templateDownload).suggestedFilename()).toBe("学生名单模板.csv");
-  await page.getByLabel("选择 Excel 或 CSV 文件").setInputFiles({
+  const firstPicker = page.waitForEvent("filechooser");
+  await page.getByRole("button", { name: "选择名单文件" }).click();
+  await (
+    await firstPicker
+  ).setFiles({
     name: "重复名单.csv",
     mimeType: "text/csv",
     buffer: Buffer.from("姓名,学号\r\n小甲,01\r\n小乙,01\r\n"),
   });
+  await expect(page.getByText("已选择：重复名单.csv")).toBeVisible();
   await expect(page.getByText("第 2 条记录：学号重复")).toBeVisible();
   await page.getByRole("button", { name: "预览名单" }).click();
   await expect(
     page.getByRole("button", { name: "确认导入 2 人" }),
   ).toBeDisabled();
-  await page.getByLabel("选择 Excel 或 CSV 文件").setInputFiles({
+  const secondPicker = page.waitForEvent("filechooser");
+  await page.getByRole("button", { name: "更换名单文件" }).click();
+  await (
+    await secondPicker
+  ).setFiles({
     name: "虚构名单.xlsx",
     mimeType:
       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",

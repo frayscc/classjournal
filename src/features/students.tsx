@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   ArrowLeft,
@@ -285,6 +285,7 @@ function Import({
     [preview, setPreview] = useState(false),
     [filename, setFilename] = useState("");
   const { error, busy, run, setError } = useFormAction();
+  const fileInput = useRef<HTMLInputElement>(null);
   const headers = rows[0] ?? [];
   const imported = rows.slice(1).map((row) => {
     const obj = Object.fromEntries(
@@ -326,8 +327,17 @@ function Import({
   return (
     <Modal title="导入学生名单" onClose={onClose} wide>
       <div className="form-stack">
-        <div className="section-head">
-          <p className="muted">支持 .xlsx 和 .csv，姓名和学号为必填列。</p>
+        <p className="muted">支持 .xlsx 和 .csv，姓名和学号为必填列。</p>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            className="button primary"
+            type="button"
+            disabled={busy}
+            onClick={() => fileInput.current?.click()}
+          >
+            <Upload size={16} />
+            {filename ? "更换名单文件" : "选择名单文件"}
+          </button>
           <button
             className="button"
             type="button"
@@ -346,51 +356,54 @@ function Import({
             下载 CSV 模板
           </button>
         </div>
-        <label>
-          选择 Excel 或 CSV 文件
-          <input
-            type="file"
-            accept=".csv,.xlsx"
-            disabled={busy}
-            onChange={(e) => {
-              const file = e.currentTarget.files?.[0];
-              if (!file) return;
-              e.currentTarget.value = "";
-              setFilename(file.name);
-              setRows([]);
-              setPreview(false);
-              void run(async () => {
-                try {
-                  const { readSheet } = await import("./sheets");
-                  const parsed = await readSheet(file);
-                  const located = parsed.slice(0, 10).findIndex((line) => {
-                    const match = matchRosterColumns(line);
-                    return match.name !== "" && match.number !== "";
-                  });
-                  const roster = parsed.slice(Math.max(0, located));
-                  if (roster.length < 2) {
-                    setError("文件只有表头或没有有效记录，请至少填写一名学生");
-                    return;
-                  }
-                  if (
-                    roster.length > 501 ||
-                    roster.some((line) => line.length > 100)
-                  ) {
-                    setError("一次最多导入 500 名学生和 100 列");
-                    return;
-                  }
-                  setRows(roster);
-                  setMapping(matchRosterColumns(roster[0]));
-                } catch (issue) {
-                  setError(
-                    issue instanceof Error ? issue.message : "无法读取文件",
-                  );
+        <input
+          ref={fileInput}
+          type="file"
+          hidden
+          accept=".csv,.xlsx"
+          disabled={busy}
+          onChange={(e) => {
+            const file = e.currentTarget.files?.[0];
+            if (!file) return;
+            e.currentTarget.value = "";
+            setFilename(file.name);
+            setRows([]);
+            setPreview(false);
+            void run(async () => {
+              try {
+                const { readSheet } = await import("./sheets");
+                const parsed = await readSheet(file);
+                const located = parsed.slice(0, 10).findIndex((line) => {
+                  const match = matchRosterColumns(line);
+                  return match.name !== "" && match.number !== "";
+                });
+                const roster = parsed.slice(Math.max(0, located));
+                if (roster.length < 2) {
+                  setError("文件只有表头或没有有效记录，请至少填写一名学生");
+                  return;
                 }
-              });
-            }}
-          />
-        </label>
-        {filename && <p className="muted">{busy ? "正在读取…" : filename}</p>}
+                if (
+                  roster.length > 501 ||
+                  roster.some((line) => line.length > 100)
+                ) {
+                  setError("一次最多导入 500 名学生和 100 列");
+                  return;
+                }
+                setRows(roster);
+                setMapping(matchRosterColumns(roster[0]));
+              } catch (issue) {
+                setError(
+                  issue instanceof Error ? issue.message : "无法读取文件",
+                );
+              }
+            });
+          }}
+        />
+        {filename && (
+          <p className="muted" role="status">
+            已选择：{filename}
+          </p>
+        )}
         {!!rows.length && (
           <>
             <div className="form-grid">
